@@ -1,6 +1,6 @@
 Package {
     name: "flow"
-    version: "0.1.0"
+    version: "0.0.1"
     entry: "flow.main"
     ffi: Ffi {}
     deps: [

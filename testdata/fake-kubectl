@@ -27,17 +27,19 @@ TABLE
     printf 'NAME       SECRETS   AGE\ndefault    0         400d\napi        0         40d\nreporter   1         12d\n' ;;
 *"get namespaces")
     printf 'NAME      STATUS   AGE\ndefault   Active   400d\nshop      Active   40d\nbilling   Active   12d\n' ;;
+# Ages here and in the pod lists must read the same a few seconds later (not `0s`
+# or `5m`), or flow redraws them and a slow run sends one more table.
 "--context demo-a -n shop get pods --show-labels --watch --output-watch-events")
     cat <<'TABLE'
 EVENT      NAME             READY   STATUS             RESTARTS      AGE   LABELS
 ADDED      api-7d9f-2xkqp   2/2     Running            0             3d    app=api,pod-template-hash=7d9f
-ADDED      api-7d9f-9mztr   1/2     CrashLoopBackOff   14 (5m ago)   3d    app=api,pod-template-hash=7d9f
+ADDED      api-7d9f-9mztr   1/2     CrashLoopBackOff   14 (15m ago)  3d    app=api,pod-template-hash=7d9f
 ADDED      worker-0         1/1     Running            0             12d   app=worker,statefulset.kubernetes.io/pod-name=worker-0
 TABLE
     sleep 1
     cat <<'TABLE'
-ADDED      api-7d9f-with-a-longer-name   0/2     ContainerCreating   0             0s    app=api,pod-template-hash=7d9f
-DELETED    api-7d9f-9mztr                1/2     CrashLoopBackOff    14 (5m ago)   3d    app=api,pod-template-hash=7d9f
+ADDED      api-7d9f-with-a-longer-name   0/2     ContainerCreating   0             15m   app=api,pod-template-hash=7d9f
+DELETED    api-7d9f-9mztr                1/2     CrashLoopBackOff    14 (15m ago)  3d    app=api,pod-template-hash=7d9f
 TABLE
     [ -n "$FLOW_FAKE_HOLD" ] && exec sleep "$FLOW_FAKE_HOLD"
     exit 0 ;;
@@ -58,7 +60,7 @@ TABLE
     cat <<'TABLE'
 NAME             READY   STATUS             RESTARTS      AGE   LABELS
 api-7d9f-2xkqp   2/2     Running            0             3d    app=api,pod-template-hash=7d9f
-api-7d9f-9mztr   1/2     CrashLoopBackOff   14 (5m ago)   3d    app=api,pod-template-hash=7d9f
+api-7d9f-9mztr   1/2     CrashLoopBackOff   14 (15m ago)  3d    app=api,pod-template-hash=7d9f
 TABLE
     ;;
 *"get pods --selector=app=worker --show-labels")
@@ -67,7 +69,7 @@ TABLE
     cat <<'TABLE'
 NAME             READY   STATUS             RESTARTS      AGE   LABELS
 api-7d9f-2xkqp   2/2     Running            0             3d    app=api,pod-template-hash=7d9f
-api-7d9f-9mztr   1/2     CrashLoopBackOff   14 (5m ago)   3d    app=api,pod-template-hash=7d9f
+api-7d9f-9mztr   1/2     CrashLoopBackOff   14 (15m ago)  3d    app=api,pod-template-hash=7d9f
 worker-0         1/1     Running            0             12d   app=worker,statefulset.kubernetes.io/pod-name=worker-0
 TABLE
     ;;
