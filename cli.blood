@@ -2,7 +2,7 @@
 namespace flow
 
 /// The same as in package.blood, which a test checks.
-pub const VERSION: str = "0.0.1"
+pub const VERSION: str = "0.0.2"
 
 const INSTALLER: str = "https://raw.githubusercontent.com/NavidJalali/flow/main/install.sh"
 
