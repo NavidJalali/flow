@@ -203,6 +203,8 @@ pub fn main() -> u8 {
         terminal.TermWakeSys,
         std.tasks.PoolTasks,
     } {
+        let done = carry_out(task_of(std.os.args())) catch { std.sys.IoError { .. } => .Some(1) }
+        if done is .Some(status) { return status }
         run() catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("flow could not start: signals cannot be watched here")

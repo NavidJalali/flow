@@ -1,0 +1,16 @@
+namespace flow
+
+test "without arguments flow opens, and it refuses what it does not know" {
+    assert task_of([]) == .Open
+    assert task_of(["update"]) == .Update
+    assert task_of(["--version"]) == .Version
+    assert task_of(["-h"]) == .Help
+    assert task_of(["updaet"]) == .Unknown { word: "updaet" }
+    assert task_of(["update", "now"]) == .Unknown { word: "now" }
+}
+
+test "the version is the one in package.blood" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text("package.blood")?.contains("version: \"$VERSION\"")
+    }
+}

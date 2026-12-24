@@ -1,0 +1,78 @@
+/// What flow does when it is given arguments, instead of opening.
+namespace flow
+
+/// The same as in package.blood, which a test checks.
+pub const VERSION: str = "0.1.0"
+
+const INSTALLER: str = "https://raw.githubusercontent.com/NavidJalali/flow/main/install.sh"
+
+/// Downloaded whole before it runs, so that a failed download is a failed update.
+const UPDATE_SCRIPT: str = r#"set -e
+script=$(mktemp)
+trap 'rm -f "$script"' EXIT
+curl -fsSL --retry 3 -o "$script" "$1"
+FLOW_INSTALL_DIR=$2 sh "$script""#
+
+const USAGE: str = "usage: flow            open flow
+       flow update     install the latest version over this one
+       flow --version  say which version this is
+"
+
+@derive(std.Eq)
+pub enum Task {
+    Open
+    Update
+    Version
+    Help
+    Unknown { word: str }
+}
+
+pub fn task_of(args: [str]) -> Task {
+    if args.len == 0 { return .Open }
+    if args.len > 1 { return .Unknown { word: args[1].clone() } }
+    match args[0] {
+        "update" => .Update,
+        "--version" => .Version,
+        "--help" => .Help,
+        "-h" => .Help,
+        _ => .Unknown { word: args[0].clone() },
+    }
+}
+
+pub fn update_args(installer: str, dir: str) -> Vec<str> {
+    owned(["sh", "-c", UPDATE_SCRIPT, "flow-update", installer.clone(), dir.clone()])
+}
+
+/// Replaces the flow that is running, wherever it is installed.
+priv fn update() -> u8 needs { std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    try {
+        let dir = std.path.parent(std.os.self_path()?)?
+        if run_in_terminal(update_args(INSTALLER, dir))? is .Code(0) { return 0 }
+        std.sys.Stdio.eprintln("flow was not updated.")
+    } catch {
+        std.os.Errno { .. } => std.sys.Stdio.eprintln("flow cannot tell where it is installed"),
+        std.NotFound => std.sys.Stdio.eprintln("flow cannot tell where it is installed"),
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot run sh"),
+    }
+    1
+}
+
+/// `.None` when flow is to open.
+pub fn carry_out(task: Task) -> Option<u8> needs { std.sys.Process, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    match task {
+        .Open => .None,
+        .Update => .Some(update()),
+        .Version => {
+            std.sys.Stdio.write_out("flow $VERSION\n")?
+            .Some(0)
+        }
+        .Help => {
+            std.sys.Stdio.write_out(USAGE)?
+            .Some(0)
+        }
+        .Unknown { word } => {
+            std.sys.Stdio.eprintln("flow does not know '$word'\n$USAGE")
+            .Some(2)
+        }
+    }
+}

@@ -3,7 +3,18 @@
 A small terminal Kubernetes manager. It drives your own `kubectl`, so your
 kubeconfig and login helpers work unchanged and flow never handles credentials.
 
-## Run
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/NavidJalali/flow/main/install.sh | sh
+```
+
+It goes in `~/.local/bin`, or in `$FLOW_INSTALL_DIR`. It needs `kubectl`, and
+runs on macOS 15+ (Apple silicon) and Linux (x86-64 or arm64, glibc 2.34+).
+
+`flow update` installs the latest version over the one you have.
+
+## Build
 
 ```sh
 blood build flow.main -o ./flow && ./flow
