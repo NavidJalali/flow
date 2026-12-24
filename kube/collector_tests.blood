@@ -2,7 +2,7 @@ namespace flow
 
 priv fn collected(ns: str) -> str needs { std.sys.Process } fails { std.Malformed } {
     let out: Vec<str> = []
-    for msg in measure(fake(), demo(ns)?) {
+    for msg in [measure_usage(fake(), demo(ns)?), measure_specs(fake(), demo(ns)?)] {
         match msg {
             .Specs { place: _, specs } => out.push("${specs.len()} specs"),
             .Usage { place: _, usage } => out.push("${usage.len()} uses"),
@@ -15,12 +15,58 @@ priv fn collected(ns: str) -> str needs { std.sys.Process } fails { std.Malforme
 
 test "collects limits and use" {
     provide { std.sys.Host } {
-        assert collected("shop")? == "3 specs; 4 uses"
+        assert collected("shop")? == "4 uses; 3 specs"
     }
 }
 
 test "says which part could not be read" {
     provide { std.sys.Host } {
         assert collected("broken")?.contains("use failed: error: Metrics API not available")
+    }
+}
+
+priv fn slow_call(limit_ns: u64) -> str needs { std.sys.Process } {
+    try { capture_within(Kubectl { program: "sleep" }, owned(["0.5"]), limit_ns)? } catch {
+        KubectlError { message } => message,
+    }
+}
+
+test "a call is given as long as it is allowed" {
+    provide { std.sys.Host } {
+        assert slow_call(50_000_000) == "sleep: timed out"
+        assert slow_call(30_000_000_000) == ""
+    }
+}
+
+test "reading every pod is allowed longer than other calls" {
+    assert SPECS_LIMIT_NS >= 3 * CALL_LIMIT_NS
+}
+
+// Shown use must not wait for the specs, which take long in a large namespace.
+test "sends use before the specs" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let requests = std.sync.Channel.new<VitalsRequest>(0)
+        defer std.sync.Channel.release(requests)
+        let results = std.sync.Channel.new<Msg>(8)
+        defer std.sync.Channel.release(results)
+        let _ = requests.send(.Watch { place: demo("shop")? })
+        let order = scope {
+            let collector = fork { collect(fake(), requests, results, waker) }
+            let order = ""
+            for _ in 0..2u64 {
+                match results.recv_timeout(10_000_000_000) {
+                    .Ok(.Usage { .. }) => order.push("use "),
+                    .Ok(.Specs { .. }) => order.push("specs "),
+                    _ => order.push("other "),
+                }
+            }
+            std.sync.Channel.close(requests)
+            let _ = collector.join()
+            order
+        }
+        assert order == "use specs "
     }
 }

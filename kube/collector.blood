@@ -10,15 +10,20 @@ pub enum VitalsRequest {
 /// The metrics server measures about this often, so asking more tells nothing.
 const MEASURE_NS: u64 = 15_000_000_000
 
-pub fn measure(kubectl: Kubectl, place: Place) -> Vec<Msg> needs { std.sys.Process } {
-    let out: Vec<Msg> = []
-    out.push(try { Msg.Specs { place: place.clone(), specs: parse_specs(capture(kubectl, specs_args(place))?) } } catch {
-        KubectlError { message } => .MetricsFailed { place: place.clone(), usage: false, error: message },
-    })
-    out.push(try { Msg.Usage { place: place.clone(), usage: parse_usage(capture(kubectl, usage_args(place))?) } } catch {
+/// kubectl reads whole pods, 500 to a request, so a namespace with thousands takes
+/// many times longer than other calls. Each request still has its own limit.
+const SPECS_LIMIT_NS: u64 = 60_000_000_000
+
+priv fn measure_usage(kubectl: Kubectl, place: Place) -> Msg needs { std.sys.Process } {
+    try { Msg.Usage { place: place.clone(), usage: parse_usage(capture(kubectl, usage_args(place))?) } } catch {
         KubectlError { message } => .MetricsFailed { place: place.clone(), usage: true, error: message },
-    })
-    out
+    }
+}
+
+priv fn measure_specs(kubectl: Kubectl, place: Place) -> Msg needs { std.sys.Process } {
+    try { Msg.Specs { place: place.clone(), specs: parse_specs(capture_within(kubectl, specs_args(place), SPECS_LIMIT_NS)?) } } catch {
+        KubectlError { message } => .MetricsFailed { place: place.clone(), usage: false, error: message },
+    }
 }
 
 /// Measures the watched place again and again, until the channel closes.
@@ -49,10 +54,10 @@ pub fn collect(
             .Err(.Closed) => break,
         }
         if watched is .Some(place) {
-            for msg in measure(kubectl, place) {
-                if requests.is_closed() { break }
-                deliver(results, waker, msg.clone())
-            }
+            // Use is quick to read, so it is shown without waiting for the specs.
+            deliver(results, waker, measure_usage(kubectl, place))
+            if requests.is_closed() { break }
+            deliver(results, waker, measure_specs(kubectl, place))
         }
     }
 }

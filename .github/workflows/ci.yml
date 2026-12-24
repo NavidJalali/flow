@@ -1,19 +1,21 @@
-# Tests and builds flow on every push and pull request. A v* tag also publishes
-# the binaries as a GitHub release.
+# Tests and builds flow on every push to main and every pull request. On main, a
+# version in package.blood that has no tag yet is also tagged and released, from
+# the binaries this run built. ./release.sh makes such a commit.
 name: CI
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  # A new push to a pull request replaces the old run. On main every commit has
+  # its own group, so that none loses its place in the queue for a Mac.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Blood is pre-alpha: move this on purpose, then run `blood pkg update`.
@@ -35,15 +37,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Check that the tag matches package.blood
-        if: github.ref_type == 'tag'
-        run: |
-          version=$(sed -n 's/^ *version: "\(.*\)".*/\1/p' package.blood)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match version $version in package.blood"
-            exit 1
-          fi
 
       - name: Install Blood
         run: |
@@ -69,23 +62,45 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    concurrency: release
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Look for a version without a tag
+        id: version
+        run: |
+          version=$(sed -n 's/^ *version: "\(.*\)".*/\1/p' package.blood)
+          [ -n "$version" ] || { echo "::error::no version in package.blood"; exit 1; }
+          # 2 means that there is no such tag; anything else is a real error.
+          found=0
+          git ls-remote --exit-code --tags origin "refs/tags/v$version" || found=$?
+          case $found in
+            0) echo "v$version is already released" ;;
+            2) echo "tag=v$version" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$found" ;;
+          esac
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.version.outputs.tag
         with:
           path: dist
           merge-multiple: true
 
       - name: Publish
+        if: steps.version.outputs.tag
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           sha256sum flow-*.tar.gz > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes flow-*.tar.gz SHA256SUMS.txt
+          gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes flow-*.tar.gz SHA256SUMS.txt

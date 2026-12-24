@@ -1,0 +1,47 @@
+# GitHub is short of Macs, and gives up on a job that has waited 15 minutes for
+# one. This runs such jobs again, up to three times. Jobs that really failed, or
+# that somebody cancelled, are left alone.
+name: Retry
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - name: Run again the jobs that never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: repos/${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          head=$(gh api "$REPO/commits/main" --jq .sha)
+          if [ "$head" != "$SHA" ]; then echo "main has moved on"; exit 0; fi
+
+          jobs=$(gh api "$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .id')
+          if [ -z "$jobs" ]; then echo "no job failed"; exit 0; fi
+
+          for job in $jobs; do
+            waited=$(gh api "$REPO/check-runs/$job/annotations" \
+              --jq 'any(.[]; .message | startswith("The job was not acquired by Runner"))')
+            if [ "$waited" != true ]; then echo "job $job had a runner, or was cancelled"; exit 0; fi
+          done
+          gh api -X POST "$REPO/actions/runs/$RUN/rerun-failed-jobs"

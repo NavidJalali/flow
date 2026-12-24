@@ -24,10 +24,10 @@ priv fn last_line(text: str) -> str {
 
 /// Runs kubectl once, whether or not it succeeds. The child's stdin is not the
 /// terminal, so a login helper cannot prompt behind the UI.
-priv fn run_kubectl(kubectl: Kubectl, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { KubectlError } {
+priv fn run_kubectl(kubectl: Kubectl, move args: Vec<str>, limit_ns: u64) -> std.sys.Output needs { std.sys.Process } fails { KubectlError } {
     let command = std.sys.command(kubectl.program)
     command.args = move args
-    command.timeout_ns = CALL_LIMIT_NS
+    command.timeout_ns = limit_ns
     try { std.sys.Process.run_status(command)? } catch {
         std.sys.IoError { kind, path: _ } => {
             let reason = match kind {
@@ -47,7 +47,11 @@ priv fn failure_text(kubectl: Kubectl, stderr: str) -> str {
 
 /// Runs kubectl once and returns what it printed.
 priv fn capture(kubectl: Kubectl, move args: Vec<str>) -> str needs { std.sys.Process } fails { KubectlError } {
-    let output = run_kubectl(kubectl, move args)?
+    capture_within(kubectl, move args, CALL_LIMIT_NS)?
+}
+
+priv fn capture_within(kubectl: Kubectl, move args: Vec<str>, limit_ns: u64) -> str needs { std.sys.Process } fails { KubectlError } {
+    let output = run_kubectl(kubectl, move args, limit_ns)?
     if output.status is .Code(0) { return output.stdout.clone() }
     fail KubectlError { message: failure_text(kubectl, output.stderr) }
 }

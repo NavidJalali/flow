@@ -92,7 +92,7 @@ pub fn find_types(kubectl: Kubectl, context: id.ContextName) -> Msg needs { std.
     try {
         // One API group that does not answer makes kubectl fail, after printing
         // all the others.
-        let output = run_kubectl(kubectl, types_args(context))?
+        let output = run_kubectl(kubectl, types_args(context), CALL_LIMIT_NS)?
         let types = parse_types(output.stdout)
         if types.is_empty() { fail KubectlError { message: failure_text(kubectl, output.stderr) } }
         Msg.Types { context: context.clone(), types }
