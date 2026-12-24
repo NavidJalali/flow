@@ -1,0 +1,168 @@
+namespace flow
+
+priv const REPLAY: str = "EVENT      NAME    READY   STATUS    RESTARTS   AGE   LABELS\nADDED      api-1   1/1     Running   0          3d    app=x\nADDED      b       1/1     Running   0          5s    app=x\n"
+
+priv fn read_all(mut live: LiveTable, text: str, now_ms: u64) {
+    for line in text.lines() {
+        live.read(line, now_ms)
+    }
+}
+
+priv fn rows_text(live: LiveTable) -> str {
+    let out: Vec<str> = []
+    for row in live.table().rows {
+        out.push(std.text.join(row.cells, "|"))
+    }
+    std.text.join(out, "\n")
+}
+
+test "a watch starts with the whole list" {
+    let live = LiveTable.new()
+    read_all(mut live, REPLAY, 0)
+    assert std.text.join(live.table().columns, " ") == "NAME READY STATUS RESTARTS AGE LABELS"
+    assert rows_text(live) == "api-1|1/1|Running|0|3d|app=x\nb|1/1|Running|0|5s|app=x"
+}
+
+test "rows are read right after kubectl widens its columns" {
+    let live = LiveTable.new()
+    read_all(mut live, REPLAY, 0)
+    // As printed by kubectl 1.38.
+    read_all(mut live, "ADDED      a-very-much-longer-pod-name-than-before   1/1     ContainerCreating   0          0s    app=x\nMODIFIED   api-1                                     1/1     CrashLoopBackOff    14 (5m ago)   3d    app=x\nDELETED    b                                         1/1     Running             0             3d    app=x\n", 0)
+    assert rows_text(live) == "api-1|1/1|CrashLoopBackOff|14 (5m ago)|3d|app=x\na-very-much-longer-pod-name-than-before|1/1|ContainerCreating|0|0s|app=x"
+}
+
+test "empty cells and characters of several bytes keep their columns" {
+    let live = LiveTable.new()
+    read_all(mut live, "EVENT   NAME   NOTE   AGE\nADDED   a             1d\nADDED   b      é      2d\nADDED   c      ééééé   3d\nADDED   d              4d\n", 0)
+    assert rows_text(live) == "a||1d\nb|é|2d\nc|ééééé|3d\nd||4d"
+}
+
+test "a name that comes back is shown once" {
+    let live = LiveTable.new()
+    read_all(mut live, REPLAY, 0)
+    read_all(mut live, "DELETED    api-1   1/1     Running   0          3d    app=x\nDELETED    api-1   1/1     Running   0          3d    app=x\nADDED      api-1   0/1     Pending   0          0s    app=x\n", 0)
+    assert rows_text(live) == "b|1/1|Running|0|5s|app=x\napi-1|0/1|Pending|0|0s|app=x"
+}
+
+test "ages go on between changes" {
+    let live = LiveTable.new()
+    read_all(mut live, REPLAY, 1000)
+    read_all(mut live, "MODIFIED   api-1   1/1     Running   2 (5m ago)   3d    app=x\n", 1000)
+    assert !live.tick(1900)
+    assert live.tick(61000)
+    assert rows_text(live) == "api-1|1/1|Running|2 (6m ago)|3d|app=x\nb|1/1|Running|0|65s|app=x"
+    assert !live.tick(61000)
+}
+
+priv fn pods_in(ns: str) -> Listing fails { std.Malformed } {
+    .Cluster { target: Target { place: Place { context: id.ContextName.parse("demo-a")?, ns: id.Namespace.parse(ns)? }, resource: .Pods } }
+}
+
+priv fn of_resource(resource: Resource) -> Listing fails { std.Malformed } {
+    .Cluster { target: Target { place: Place { context: id.ContextName.parse("demo-a")?, ns: id.Namespace.parse("shop")? }, resource: resource.clone() } }
+}
+
+priv fn told(results: std.sync.Channel<Msg>) -> str {
+    let seen: Vec<str> = []
+    while results.len() > 0 {
+        match results.try_recv() {
+            .Ok(msg) => match msg {
+                .Rows { listing: _, table } => seen.push("${table.rows.len()} under ${table.columns[0]}"),
+                .RowsFailed { listing: _, error } => seen.push("failed: $error"),
+                _ => seen.push("unexpected"),
+            },
+            .Err(_) => break,
+        }
+    }
+    std.text.join(seen, "; ")
+}
+
+/// Lists once and, if `watch`, follows until the watch ends. With `waiting`,
+/// something else has already been asked for.
+priv fn listed(program: str, listing: Listing, watch: bool, waiting: bool) -> str needs {
+    std.sys.Process,
+    std.sys.Clock,
+    std.os.Libc,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+} {
+    let kubectl = Kubectl { program: program.clone() }
+    let requests = std.sync.Channel.new<ListRequest>(0)
+    defer std.sync.Channel.release(requests)
+    let results = std.sync.Channel.new<Msg>(0)
+    defer std.sync.Channel.release(results)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    if waiting { let _ = requests.send(.Stop) }
+    let found = list_once(kubectl, listing, requests, results, wake.waker())
+    let out = told(results)
+    if !watch { return out }
+    if found is .Some(how) {
+        let end = follow_list(kubectl, listing, how.0, how.1, requests, results, wake.waker())
+        let word = match end {
+            .Interrupted => "interrupted",
+            .Over => "over",
+            .Refused => "refused",
+        }
+        return "$out; ${told(results)}; $word"
+    }
+    "$out; not watched"
+}
+
+priv const FAKE: str = "testdata/fake-kubectl"
+
+test "lists contexts, namespaces, pods, and only the pods a workload selects" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        assert listed(FAKE, .Contexts, false, false) == "2 under NAME"
+        assert listed(FAKE, of_resource(.Namespaces)?, false, false) == "3 under NAME"
+        assert listed(FAKE, pods_in("shop")?, false, false) == "3 under NAME"
+        assert listed(FAKE, of_resource(.PodsOf { workload: .Deployment, name: id.ObjectName.parse("api")? })?, false, false) == "2 under NAME"
+        assert listed(FAKE, of_resource(.PodsOf { workload: .StatefulSet, name: id.ObjectName.parse("worker")? })?, false, false) == "1 under NAME"
+    }
+}
+
+test "a workload without a selector lists nothing rather than every pod" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        assert listed(FAKE, of_resource(.PodsOf { workload: .Deployment, name: id.ObjectName.parse("bare")? })?, false, false) == "failed: bare has no pod selector"
+    }
+}
+
+test "a failed listing is reported with kubectl's final line, and a missing kubectl too" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        assert listed(FAKE, pods_in("broken")?, true, false) == "failed: Unable to connect to the server: demo outage; not watched"
+        assert listed("testdata/no-such-kubectl", .Contexts, false, false) == "failed: testdata/no-such-kubectl: not found"
+    }
+}
+
+test "changes are shown as they come, the first list all at once" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        assert listed(FAKE, pods_in("shop")?, true, false) == "3 under NAME; 3 under NAME; 3 under NAME; over"
+    }
+}
+
+test "contexts are not watched, and a refused watch is told apart from one that ended" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        assert listed(FAKE, .Contexts, true, false) == "2 under NAME; not watched"
+        assert listed(FAKE, of_resource(.Deployments)?, true, false).ends_with("; refused")
+        assert listed(FAKE, pods_in("unwatched")?, true, false).ends_with("; refused")
+    }
+}
+
+test "a listing nobody waits for any more is given up" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        assert listed(FAKE, pods_in("shop")?, false, true) == ""
+    }
+}
+
+test "a long replay keeps labels out of the ages when its columns move" {
+    let live = LiveTable.new()
+    read_all(mut live, REPLAY, 0)
+    read_all(mut live, "ADDED      c                    1/1     Running                  0             5d12h   app=c,team=logistics\nADDED      d-with-a-long-name   0/1     ContainerStatusUnknown   14 (5m ago)   3d      app=d\n", 0)
+    assert rows_text(live).ends_with("c|1/1|Running|0|5d12h|app=c,team=logistics\nd-with-a-long-name|0/1|ContainerStatusUnknown|14 (5m ago)|3d|app=d")
+}
+
+test "a longer cell next to an empty one still moves the columns" {
+    let live = LiveTable.new()
+    read_all(mut live, "EVENT   NAME   NOTE   AGE\nADDED   a      x      1d\nADDED   longer-name          2d\nADDED   b                    3d\n", 0)
+    assert rows_text(live) == "a|x|1d\nlonger-name||2d\nb||3d"
+}

@@ -108,3 +108,19 @@ test "a selector that would match every pod is refused" {
     assert selector_of("map[app:api]") == "refused"
     assert selector_of(r#"{"matchExpressions":[{"key":"a","operator":"Near","values":["b"]}]}"#) == "refused"
 }
+
+test "watching has no request timeout to cut it off" {
+    let place = Place { context: id.ContextName.parse("c1")?, ns: id.Namespace.parse("shop")? }
+    let args = watch_args(rows_args(Target { place, resource: .Pods }))
+    assert std.text.join(args, " ") == "--context c1 -n shop get pods --show-labels --watch --output-watch-events"
+}
+
+test "a long list is read right though its columns move between batches" {
+    // The second batch is wider because of its last row, not its first.
+    let text = "NAME    READY   STATUS    RESTARTS   AGE   LABELS\napi-1   2/2     Running   0          3d    app=api\nb       1/1     Running            0             5d12h   app=b,team=x\nc-with-a-long-name   0/1     ContainerStatusUnknown   14 (5m ago)   3d   app=c\n"
+        .replace("b       1/1     Running            0             5d12h", "b                    1/1     Running                  0             5d12h")
+    let table = parse_table(text)
+    assert joined(table.rows[0].cells) == "api-1 2/2 Running 0 3d app=api"
+    assert joined(table.rows[1].cells) == "b 1/1 Running 0 5d12h app=b,team=x"
+    assert joined(table.rows[2].cells) == "c-with-a-long-name 0/1 ContainerStatusUnknown 14 (5m ago) 3d app=c"
+}

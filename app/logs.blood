@@ -58,7 +58,7 @@ priv fn open_logs(mut s: State, place: Place, name: id.ObjectName) {
     s.log.open(name.clone())
     read_shown_log(mut s, place)
     ask_containers(mut s)
-    s.outbox.push(.Pause)
+    s.list_outbox.push(.Stop)
 }
 
 /// The list was left as it was, so it is back at once and then refreshed.

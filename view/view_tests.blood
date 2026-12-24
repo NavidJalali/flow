@@ -352,11 +352,11 @@ test "narrowing is always on show, with how much is left" {
 test "narrow terminals give up the app before the restarts, never the health" {
     let long = PODS.replace("NAME    ", "NAME                             ").replace("api-1   ", "api-with-a-rather-long-name-01   ").replace("api-2   ", "api-with-a-rather-long-name-02   ")
     let s = showing('1', long)?
-    let app = drawn(mut s, 92, 20)
+    let app = drawn(mut s, 100, 20)
     assert !app.contains("APP") && app.contains("RESTARTS")
     let app = drawn(mut s, 54, 20)
     assert !app.contains("RESTARTS") && app.contains("NAME") && app.contains("HEALTH")
-    let app = drawn(mut s, 100, 20)
+    let app = drawn(mut s, 120, 20)
     assert app.contains("APP")
 }
 
@@ -551,6 +551,16 @@ test "pods show what they use against their limits" {
     assert app.contains("40m/–") && app.contains("64Mi/–")
 }
 
+test "age and restarts stay when use comes in" {
+    let s = showing('1', PODS)?
+    let before = drawn(mut s, 80, 20)
+    assert before.contains("RESTARTS") && before.contains("AGE")
+    let m = measured()?
+    let after = drawn(mut m, 80, 20)
+    assert after.contains("RESTARTS") && after.contains("AGE")
+    assert after.contains("210m/500m") && after.contains("490Mi/512Mi")
+}
+
 test "vitals not known yet are not shown as zero" {
     let s = showing('1', PODS)?
     let app = drawn(mut s, 130, 20)
@@ -559,7 +569,7 @@ test "vitals not known yet are not shown as zero" {
 
 test "use outlives everything but the name and health on narrow terminals" {
     let s = measured()?
-    let app = drawn(mut s, 66, 20)
+    let app = drawn(mut s, 54, 20)
     assert app.contains("MEMORY") && !app.contains("APP") && !app.contains("RESTARTS")
 }
 

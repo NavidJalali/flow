@@ -247,7 +247,7 @@ priv fn draw_item(s: State, entry: Entry, columns: Vec<Fitted>, words: Vec<str>,
         v.text(marker, tui.TextOptions { foreground: th.accent.foreground, background, width: .fixed(2) })
         for i in 0..columns.len() {
             let ink = column_pen(th, entry, columns[i].column)
-            let text = cell_text(s.table, entry, columns[i].column)
+            let text = if columns[i].brief { brief_text(s.table, entry, columns[i].column) } else { cell_text(s.table, entry, columns[i].column) }
             let shown = if i == 0 {
                 let indent = if s.narrowing.by_app { "  " } else { "" }
                 "$indent${ui.tokens.fit(text, std.u64.saturating_sub(columns[i].width, indent.len()), .Middle)}"

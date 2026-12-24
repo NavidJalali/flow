@@ -85,6 +85,27 @@ pub fn Age.parse(text: str) -> Age fails { std.Malformed } {
     Age { seconds }
 }
 
+priv fn two_units(large: u64, large_unit: str, small: u64, small_unit: str) -> str {
+    if small == 0 { "$large$large_unit" } else { "$large$large_unit$small$small_unit" }
+}
+
+/// Writes an age the way kubectl does, which is coarser the older it is.
+pub fn Age.show(age: Age) -> str {
+    let s = age.seconds
+    let minutes = s / 60
+    let hours = s / 3600
+    let days = s / 86400
+    if s < 120 { return "${s}s" }
+    if minutes < 10 { return two_units(minutes, "m", s % 60, "s") }
+    if minutes < 180 { return "${minutes}m" }
+    if hours < 8 { return two_units(hours, "h", minutes % 60, "m") }
+    if hours < 48 { return "${hours}h" }
+    if days < 8 { return two_units(days, "d", hours % 24, "h") }
+    if days < 730 { return "${days}d" }
+    if days < 2920 { return two_units(days / 365, "y", days % 365, "d") }
+    "${days / 365}y"
+}
+
 priv fn count_of(text: str) -> u64 fails { std.Malformed } {
     try { std.num.parse_u64(text)? } catch {
         std.Overflow { .. } => fail std.Malformed { at: 0 },

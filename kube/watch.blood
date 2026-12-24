@@ -1,0 +1,433 @@
+/// Keeps the list on screen up to date, on its own thread: lists it once, then
+/// has kubectl watch it for changes.
+namespace flow
+
+pub enum ListRequest {
+    Show { listing: Listing }
+    /// Something else is on screen.
+    Stop
+}
+
+/// How long to wait before listing again, after a failure or a watch that ended.
+const REFRESH_NS: u64 = 2_000_000_000
+/// How often to look whether something else is wanted.
+const LOOK_NS: u64 = 50_000_000
+/// The most often a changing list is sent to the screen.
+const BATCH_MS: u64 = 250
+/// How often ages are brought up to date between changes.
+const TICK_MS: u64 = 1000
+/// A watch starts by repeating the whole list. This is how long that may go on.
+const REPLAY_MS: u64 = 1000
+/// How long a watch may say nothing at first, when there is something to say.
+const SILENCE_MS: u64 = 10_000
+/// A watch is started afresh this often, so that nothing stays wrong for long.
+const RESYNC_MS: u64 = 300_000
+/// How often to just list again before trying a refused watch once more.
+const POLLS_AFTER_REFUSAL: u64 = 30
+const IDLE_NS: u64 = 3_600_000_000_000
+
+@derive(Copy)
+struct Interrupted {}
+
+/// How a watch came to its end.
+@derive(Copy)
+enum WatchEnd {
+    /// Something else is wanted, or flow is quitting.
+    Interrupted
+    /// As every watch does in time.
+    Over
+    /// It failed, or this list cannot be watched.
+    Refused
+}
+
+struct LiveRow {
+    cells: Vec<str>
+    /// What the row said when it was read, and when that was.
+    age: Option<Age>
+    restarts: Option<u64>
+    restarted: Option<Age>
+    read_at_ms: u64
+    deleted: bool
+}
+
+/// A table built from what a watch prints.
+pub struct LiveTable {
+    columns: Vec<str>
+    /// Where the event column and the others start, in characters.
+    starts: Vec<u64>
+    name_at: Option<u64>
+    age_at: Option<u64>
+    restarts_at: Option<u64>
+    /// Deleted rows stay until the watch is started afresh.
+    rows: Vec<LiveRow>
+    /// Where each name that is not deleted is in `rows`.
+    places: Map<str, u64>
+}
+
+pub fn LiveTable.new() -> LiveTable {
+    LiveTable { columns: [], starts: [], name_at: .None, age_at: .None, restarts_at: .None, rows: [], places: Map.new() }
+}
+
+/// Splits a row that has an empty cell and one longer than any before it, which
+/// moved the columns after it.
+priv fn split_moved_row(line: str, mut starts: Vec<u64>) -> Vec<str> {
+    let widths: Vec<u64> = []
+    for i in 1..starts.len() {
+        widths.push(starts[i] - starts[i - 1])
+    }
+    let cells: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..widths.len() {
+        let at = from
+        let runes: u64 = 0
+        let spaces: u64 = 0
+        while at < line.len() && (runes < widths[i] || spaces < KUBECTL_GAP) {
+            let b = line.byte(at)
+            if (b & 0xC0) != 0x80 {
+                runes += 1
+                spaces = if b == ' ' { spaces + 1 } else { 0 }
+            }
+            at += 1
+        }
+        // The last character may take more than one byte.
+        while at < line.len() && (line.byte(at) & 0xC0) == 0x80 {
+            at += 1
+        }
+        if runes > widths[i] { widths[i] = runes }
+        let cell: view str = line[from..at]
+        cells.push(cell.trim())
+        from = at
+    }
+    let rest: view str = line[from..]
+    cells.push(rest.trim())
+    for i in 1..starts.len() {
+        starts[i] = starts[i - 1] + widths[i - 1]
+    }
+    cells
+}
+
+priv fn read_header(mut live: LiveTable, line: str) {
+    live.starts = column_starts(line)
+    let table = Table { columns: cells_of(line, live.starts), rows: [] }
+    let _ = table.columns.try_remove(0)
+    live.name_at = column_index(table, "NAME")
+    live.age_at = column_index(table, "AGE")
+    live.restarts_at = column_index(table, "RESTARTS")
+    live.columns = table.columns.clone()
+}
+
+/// Takes in one line that kubectl printed `now_ms` into the watch.
+pub fn LiveTable.read(mut live: LiveTable, line: str, now_ms: u64) {
+    if line.trim().is_empty() { return }
+    if line.starts_with("EVENT ") {
+        read_header(mut live, line)
+        return
+    }
+    let cells = split_row(line, mut live.starts) ?? split_moved_row(line, mut live.starts)
+    let event = cells.try_remove(0) ?? ""
+    let name = match live.name_at {
+        .Some(at) => cells.get_cloned(at) ?? "",
+        .None => return,
+    }
+    if name.is_empty() { return }
+    if event == "DELETED" {
+        if live.places.remove(name) is .Some(at) { live.rows[at].deleted = true }
+        return
+    }
+    if event != "ADDED" && event != "MODIFIED" { return }
+    let row = LiveRow { cells: move cells, age: .None, restarts: .None, restarted: .None, read_at_ms: now_ms, deleted: false }
+    if live.age_at is .Some(at) { row.age = (try Age.parse(row.cells[at])).ok() }
+    if live.restarts_at is .Some(at) {
+        if (try Restarts.parse(row.cells[at])).ok() is .Some(restarts) {
+            row.restarts = .Some(restarts.count)
+            row.restarted = (try Age.parse(restarts.last.replace(" ago", ""))).ok()
+        }
+    }
+    match live.places.lookup(name) {
+        .Some(at) => live.rows[at] = move row,
+        .None => {
+            live.places.insert(move name, live.rows.len())
+            live.rows.push(move row)
+        }
+    }
+}
+
+priv fn later(age: Age, passed_ms: u64) -> str {
+    Age.show(Age { seconds: age.seconds + passed_ms / 1000 })
+}
+
+/// Brings the ages up to date, since kubectl only prints a row when it changes.
+/// Answers whether any of them reads differently.
+pub fn LiveTable.tick(mut live: LiveTable, now_ms: u64) -> bool {
+    let changed = false
+    for i in 0..live.rows.len() {
+        if live.rows[i].deleted { continue }
+        let passed = std.u64.saturating_sub(now_ms, live.rows[i].read_at_ms)
+        if live.age_at is .Some(at) {
+            if live.rows[i].age is .Some(age) {
+                let text = later(age, passed)
+                if text != live.rows[i].cells[at] {
+                    live.rows[i].cells[at] = move text
+                    changed = true
+                }
+            }
+        }
+        if live.restarts_at is .Some(at) {
+            if live.rows[i].restarted is .Some(age) {
+                let text = "${live.rows[i].restarts ?? 0} (${later(age, passed)} ago)"
+                if text != live.rows[i].cells[at] {
+                    live.rows[i].cells[at] = move text
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+pub fn LiveTable.table(live: LiveTable) -> Table {
+    let table = Table { columns: live.columns.clone(), rows: Vec.with_capacity(live.places.len()) }
+    for row in live.rows {
+        if !row.deleted { table.rows.push(Row { cells: row.cells.clone() }) }
+    }
+    table
+}
+
+priv fn is_wanted_elsewhere(requests: std.sync.Channel<ListRequest>) -> bool {
+    requests.len() > 0 || requests.is_closed()
+}
+
+priv fn start(kubectl: Kubectl, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { KubectlError } {
+    let command = std.sys.command(kubectl.program)
+    command.args = args.clone()
+    // It stays in this process group, so that closing the terminal ends it too.
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind, path: _ } => {
+            let reason = if kind is .NotFound { "not found" } else { "could not be run" }
+            fail KubectlError { message: "${kubectl.program}: $reason" }
+        }
+    }
+}
+
+/// Reads what there is. Answers whether that was the last of it, and whether
+/// there was nothing for now.
+priv fn read_some(mut child: std.sys.IoChild, mut chunk: std.bytes.Bytes) -> (bool, bool) {
+    chunk.clear()
+    try { (child.read_stdout_within(mut chunk, LOOK_NS)? == 0, false) } catch {
+        std.sys.IoError { kind, path: _ } => if kind is .TimedOut { (false, true) } else { (true, false) },
+    }
+}
+
+/// Like `capture`, but gives up as soon as something else is wanted.
+priv fn fetch(
+    kubectl: Kubectl,
+    args: Vec<str>,
+    requests: std.sync.Channel<ListRequest>,
+) -> str needs { std.sys.Process, std.sys.Clock } fails { KubectlError, Interrupted } {
+    let child = start(kubectl, args)?
+    let started = std.time.Timer.start()
+    let printed = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        if is_wanted_elsewhere(requests) {
+            child.abort()
+            fail Interrupted {}
+        }
+        if started.elapsed_ns() > CALL_LIMIT_NS {
+            child.abort()
+            fail KubectlError { message: "${kubectl.program}: timed out" }
+        }
+        let (ended, _) = read_some(mut child, mut chunk)
+        printed.push_bytes(chunk.view_of())
+        if ended { break }
+    }
+    let output = try { child.close()? } catch {
+        std.sys.IoError { .. } => fail KubectlError { message: "${kubectl.program} failed" },
+    }
+    if output.status is .Code(0) { return std.text.from_utf8_lossy(printed.view_of()) }
+    fail KubectlError { message: failure_text(kubectl, output.stderr) }
+}
+
+/// The command that lists a target. A workload's pods take a call to find out
+/// its selector first.
+priv fn list_args(
+    kubectl: Kubectl,
+    listing: Listing,
+    requests: std.sync.Channel<ListRequest>,
+) -> Vec<str> needs { std.sys.Process, std.sys.Clock } fails { KubectlError, Interrupted } {
+    match listing {
+        .Contexts => owned(["config", "get-contexts", "-o", "name"]),
+        .Cluster { target } => match target.resource {
+            .PodsOf { workload, name } => {
+                let json = fetch(kubectl, selector_args(target.place, workload, name), requests)?
+                let selector = try { label_selector(json)? } catch {
+                    std.Malformed { .. } => fail KubectlError { message: "${name.as_str()} has no pod selector" },
+                }
+                owned_pods_args(target.place, selector)
+            }
+            _ => rows_args(target),
+        },
+    }
+}
+
+/// The kubeconfig's contexts, as a table like any other.
+priv fn context_table(printed: str) -> Table {
+    let table = Table { columns: owned(["NAME"]), rows: [] }
+    for line in lines_of(printed, "") {
+        let cells: Vec<str> = []
+        cells.push(line.clone())
+        table.rows.push(Row { cells })
+    }
+    table
+}
+
+priv fn read_listing(listing: Listing, printed: str) -> Table {
+    if listing is .Contexts { context_table(printed) } else { parse_table(printed) }
+}
+
+/// Rows are told apart by name, so a list without names cannot be watched. An
+/// empty one has no columns, and may yet turn out to have names.
+priv fn can_watch(listing: Listing, table: Table) -> bool {
+    !(listing is .Contexts) && (table.columns.is_empty() || column_index(table, "NAME") is .Some(_))
+}
+
+/// Sends the list each time it changes, until something else is wanted or the
+/// watch ends. kubectl is always gone before this returns.
+priv fn follow_list(
+    kubectl: Kubectl,
+    listing: Listing,
+    args: Vec<str>,
+    expects_rows: bool,
+    requests: std.sync.Channel<ListRequest>,
+    results: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) -> WatchEnd needs { std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+    let child = try { start(kubectl, watch_args(args))? } catch { KubectlError { .. } => return .Refused }
+    let clock = std.time.Timer.start()
+    let live = LiveTable.new()
+    let splitter = LineSplitter.new()
+    let chunk = std.bytes.Bytes.new()
+    let lines: Vec<str> = []
+    let changed = false
+    let first_at: Option<u64> = .None
+    let replayed = false
+    let sent_at: u64 = 0
+    let ticked_at: u64 = 0
+    loop {
+        if is_wanted_elsewhere(requests) {
+            child.abort()
+            return .Interrupted
+        }
+        let (ended, quiet) = read_some(mut child, mut chunk)
+        let now = clock.elapsed_ms()
+        splitter.push(chunk.view_of(), mut lines)
+        if ended { splitter.finish(mut lines) }
+        for line in lines {
+            live.read(line, now)
+            changed = true
+        }
+        lines.clear()
+        if !live.columns.is_empty() && live.name_at is .None {
+            child.abort()
+            return .Refused
+        }
+        if changed && first_at is .None { first_at = .Some(now) }
+        // Half of the list would look as if the other half had been deleted.
+        if first_at is .Some(at) {
+            if quiet || ended || now - at >= REPLAY_MS { replayed = true }
+        }
+        if replayed && !changed && now - ticked_at >= TICK_MS {
+            changed = live.tick(now)
+            ticked_at = now
+        }
+        if replayed && changed && (ended || sent_at == 0 || now - sent_at >= BATCH_MS) {
+            let _ = live.tick(now)
+            deliver(results, waker, .Rows { listing: listing.clone(), table: live.table() })
+            changed = false
+            sent_at = now
+            ticked_at = now
+        }
+        if ended { break }
+        if now >= RESYNC_MS || (expects_rows && first_at is .None && now >= SILENCE_MS) {
+            child.abort()
+            return .Over
+        }
+    }
+    let exit = child.wait_within(EXIT_NS) catch { std.sys.IoError { .. } => .None }
+    child.abort()
+    if exit is .Some(.Code(0)) { .Over } else { .Refused }
+}
+
+/// Lists once, and says so. Answers how to watch the list, if that is possible,
+/// and whether it has any rows.
+priv fn list_once(
+    kubectl: Kubectl,
+    listing: Listing,
+    requests: std.sync.Channel<ListRequest>,
+    results: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) -> Option<(Vec<str>, bool)> needs { std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+    try {
+        let args = list_args(kubectl, listing, requests)?
+        let table = read_listing(listing, fetch(kubectl, args, requests)?)
+        let has_rows = !table.rows.is_empty()
+        let watchable = can_watch(listing, table)
+        deliver(results, waker, .Rows { listing: listing.clone(), table: move table })
+        if watchable { .Some((move args, has_rows)) } else { .None }
+    } catch {
+        Interrupted { .. } => .None,
+        KubectlError { message } => {
+            deliver(results, waker, .RowsFailed { listing: listing.clone(), error: message })
+            .None
+        }
+    }
+}
+
+/// Keeps the last list asked for up to date, until the channel closes. A list
+/// that cannot be watched is listed again and again instead.
+pub fn keep_listed(
+    kubectl: Kubectl,
+    requests: std.sync.Channel<ListRequest>,
+    results: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+    let shown: Option<Listing> = .None
+    let polls: u64 = 0
+    loop {
+        match requests.recv_timeout(if shown is .None { IDLE_NS } else { REFRESH_NS }) {
+            .Ok(first) => {
+                // Only the last thing asked for still matters.
+                let last = first.clone()
+                loop {
+                    match requests.try_recv() {
+                        .Ok(next) => last = next.clone(),
+                        .Err(_) => break,
+                    }
+                }
+                polls = 0
+                shown = match last {
+                    .Show { listing } => .Some(listing.clone()),
+                    .Stop => .None,
+                }
+            }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => break,
+        }
+        if shown is .Some(listing) {
+            if list_once(kubectl, listing, requests, results, waker) is .Some(found) {
+                if polls > 0 {
+                    polls -= 1
+                } else if follow_list(kubectl, listing, found.0, found.1, requests, results, waker) is .Refused {
+                    polls = POLLS_AFTER_REFUSAL
+                }
+            }
+        }
+    }
+}

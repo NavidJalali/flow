@@ -56,7 +56,9 @@ Contexts, namespaces and pods are all lists that work the same way.
 | `?` | help |
 | `q`, `ctrl-c` | quit |
 
-Delete, restart and scale always ask first. The list refreshes every two seconds.
+Delete, restart and scale always ask first. The list follows the
+cluster as it changes, through `kubectl get --watch`. Where watching is not allowed, or
+the list has no names to tell its rows apart, it is read again every two seconds.
 
 The namespace you pick is remembered for each context, in
 `~/.local/state/flow/namespaces` (or under `$XDG_STATE_HOME`). flow starts on

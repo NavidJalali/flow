@@ -10,22 +10,27 @@ priv fn describe(req: Request) -> str {
             .Some(name) => "open ${name.as_str()}",
             .None => "open current",
         },
-        .Rows { listing } => match listing {
+        .Yaml { target, name } => "yaml ${target.resource.kubectl()} ${name.as_str()}",
+        .Describe { target, name } => "describe ${target.resource.kubectl()} ${name.as_str()}",
+        .Containers { place, name } => "containers ${at(place)} ${name.as_str()}",
+        .Owner { place, name } => "owner ${at(place)} ${name.as_str()}",
+        .DeletePod { place, name } => "delete ${at(place)} ${name.as_str()}",
+        .Restart { place, workload, name } => "restart ${at(place)} ${workload.kubectl()} ${name.as_str()}",
+        .Scale { place, workload, name, replicas } =>
+            "scale ${at(place)} ${workload.kubectl()} ${name.as_str()} $replicas",
+    }
+}
+
+priv fn describe_list(req: ListRequest) -> str {
+    match req {
+        .Show { listing } => match listing {
             .Contexts => "rows contexts",
             .Cluster { target } => match target.resource {
                 .PodsOf { workload, name } => "rows ${at(target.place)} pods of ${workload.kubectl()}/${name.as_str()}",
                 _ => "rows ${at(target.place)} ${target.resource.kubectl()}",
             },
         },
-        .Yaml { target, name } => "yaml ${target.resource.kubectl()} ${name.as_str()}",
-        .Describe { target, name } => "describe ${target.resource.kubectl()} ${name.as_str()}",
-        .Containers { place, name } => "containers ${at(place)} ${name.as_str()}",
-        .Owner { place, name } => "owner ${at(place)} ${name.as_str()}",
-        .Pause => "pause",
-        .DeletePod { place, name } => "delete ${at(place)} ${name.as_str()}",
-        .Restart { place, workload, name } => "restart ${at(place)} ${workload.kubectl()} ${name.as_str()}",
-        .Scale { place, workload, name, replicas } =>
-            "scale ${at(place)} ${workload.kubectl()} ${name.as_str()} $replicas",
+        .Stop => "pause",
     }
 }
 
@@ -60,6 +65,10 @@ priv fn sent(mut s: State) -> str {
         out.push(describe(req))
     }
     s.outbox.clear()
+    for req in s.list_outbox {
+        out.push(describe_list(req))
+    }
+    s.list_outbox.clear()
     std.text.join(out, "; ")
 }
 
@@ -97,6 +106,7 @@ priv fn opened(names: str) -> State fails { std.Malformed } {
     apply(mut s, .Opened { place: place_of("c1", "shop")? })
     feed(mut s, names)
     s.outbox.clear()
+    s.list_outbox.clear()
     s
 }
 
@@ -283,7 +293,7 @@ test "contexts are a list too, and choosing one leads on to its namespaces" {
     assert selected_name(s) == "c1"
     let _ = press(mut s, 'j')
     let _ = press(mut s, terminal.KEY_ENTER)
-    assert sent(mut s) == "open c2"
+    assert sent(mut s) == "open c2; pause"
     apply(mut s, .Opened { place: place_of("c2", "shop")? })
     assert sent(mut s) == "rows c2 shop namespaces"
     feed(mut s, "default shop")
@@ -296,7 +306,7 @@ test "a context name containing slashes can be selected" {
     let _ = sent(mut s)
     apply(mut s, .Rows { listing: .Contexts, table: parse_table("NAME\narn:aws:eks:eu:1:cluster/prod\n") })
     let _ = press(mut s, terminal.KEY_ENTER)
-    assert sent(mut s) == "open arn:aws:eks:eu:1:cluster/prod"
+    assert sent(mut s) == "open arn:aws:eks:eu:1:cluster/prod; pause"
 }
 
 test "y shows the manifest of anything, including a namespace" {

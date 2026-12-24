@@ -9,13 +9,15 @@ test "key presses change the state and hand requests to the worker" {
         let s = State.new()
         let requests = std.sync.Channel.new<Request>(0)
         defer std.sync.Channel.release(requests)
+        let lists = std.sync.Channel.new<ListRequest>(0)
+        defer std.sync.Channel.release(lists)
         let logs = std.sync.Channel.new<LogRequest>(0)
         defer std.sync.Channel.release(logs)
         let vitals = std.sync.Channel.new<VitalsRequest>(0)
         defer std.sync.Channel.release(vitals)
-        assert handle_event(mut s, key('c', terminal.KEY_PRESS), requests, logs, vitals, .None) is .Redraw
-        assert requests.len() == 2
-        assert s.outbox.is_empty()
+        assert handle_event(mut s, key('c', terminal.KEY_PRESS), requests, lists, logs, vitals, .None) is .Redraw
+        assert requests.len() == 1 && lists.len() == 1
+        assert s.outbox.is_empty() && s.list_outbox.is_empty()
     }
 }
 
@@ -24,12 +26,14 @@ test "key releases are ignored and q quits" {
         let s = State.new()
         let requests = std.sync.Channel.new<Request>(0)
         defer std.sync.Channel.release(requests)
+        let lists = std.sync.Channel.new<ListRequest>(0)
+        defer std.sync.Channel.release(lists)
         let logs = std.sync.Channel.new<LogRequest>(0)
         defer std.sync.Channel.release(logs)
         let vitals = std.sync.Channel.new<VitalsRequest>(0)
         defer std.sync.Channel.release(vitals)
-        assert handle_event(mut s, key('q', terminal.KEY_RELEASE), requests, logs, vitals, .None) is .None
-        assert handle_event(mut s, key('q', terminal.KEY_PRESS), requests, logs, vitals, .None) is .Quit
+        assert handle_event(mut s, key('q', terminal.KEY_RELEASE), requests, lists, logs, vitals, .None) is .None
+        assert handle_event(mut s, key('q', terminal.KEY_PRESS), requests, lists, logs, vitals, .None) is .Quit
     }
 }
 
@@ -38,18 +42,20 @@ test "choosing a namespace saves it straight away" {
         let s = State.new()
         let requests = std.sync.Channel.new<Request>(0)
         defer std.sync.Channel.release(requests)
+        let lists = std.sync.Channel.new<ListRequest>(0)
+        defer std.sync.Channel.release(lists)
         let logs = std.sync.Channel.new<LogRequest>(0)
         defer std.sync.Channel.release(logs)
         let vitals = std.sync.Channel.new<VitalsRequest>(0)
         defer std.sync.Channel.release(vitals)
         let file = "state/flow/namespaces"
         apply(mut s, .Opened { place: Place { context: id.ContextName.parse("c1")?, ns: id.Namespace.parse("shop")? } })
-        let _ = handle_event(mut s, key('n', terminal.KEY_PRESS), requests, logs, vitals, .Some(file.clone()))
+        let _ = handle_event(mut s, key('n', terminal.KEY_PRESS), requests, lists, logs, vitals, .Some(file.clone()))
         if s.listing() is .Some(listing) {
             apply(mut s, .Rows { listing: listing.clone(), table: parse_table("NAME\nbilling\n") })
         }
         assert load_memory(file).is_empty()
-        let _ = handle_event(mut s, key(terminal.KEY_ENTER, terminal.KEY_PRESS), requests, logs, vitals, .Some(file.clone()))
+        let _ = handle_event(mut s, key(terminal.KEY_ENTER, terminal.KEY_PRESS), requests, lists, logs, vitals, .Some(file.clone()))
         assert load_memory(file).len() == 1
     }
 }
@@ -59,6 +65,8 @@ test "a chosen theme is saved, and used the next time" {
         let s = State.new()
         let requests = std.sync.Channel.new<Request>(0)
         defer std.sync.Channel.release(requests)
+        let lists = std.sync.Channel.new<ListRequest>(0)
+        defer std.sync.Channel.release(lists)
         let logs = std.sync.Channel.new<LogRequest>(0)
         defer std.sync.Channel.release(logs)
         let vitals = std.sync.Channel.new<VitalsRequest>(0)
@@ -67,10 +75,10 @@ test "a chosen theme is saved, and used the next time" {
         assert load_look(file) is .None
         let codes: Vec<u32> = ['t', terminal.KEY_DOWN, terminal.KEY_DOWN]
         for code in codes {
-            let _ = handle_event(mut s, key(code, terminal.KEY_PRESS), requests, logs, vitals, .Some(file.clone()))
+            let _ = handle_event(mut s, key(code, terminal.KEY_PRESS), requests, lists, logs, vitals, .Some(file.clone()))
         }
         assert load_look(file) is .None
-        let _ = handle_event(mut s, key(terminal.KEY_ENTER, terminal.KEY_PRESS), requests, logs, vitals, .Some(file.clone()))
+        let _ = handle_event(mut s, key(terminal.KEY_ENTER, terminal.KEY_PRESS), requests, lists, logs, vitals, .Some(file.clone()))
         assert load_look(file) == Option<Look>.Some(s.look)
         assert load_memory(file).is_empty()
     }

@@ -15,8 +15,6 @@ priv fn pods(ns: str) -> Target fails { std.Malformed } {
 priv fn summary(msg: Msg) -> str {
     match msg {
         .Opened { place } => "opened ${place.context.as_str()} ${place.ns.as_str()}",
-        .Rows { listing, table } => "rows ${table.rows.len()} under ${table.columns[0]}",
-        .RowsFailed { listing, error } => "rows-failed: $error",
         .Yaml { target, name, text } => "yaml ${name.as_str()} ${text.lines().len()}",
         .Described { target: _, name, text } => "described ${name.as_str()} ${text.lines().len()}",
         .DescribeFailed { target: _, name, error } => "describe-failed ${name.as_str()}: $error",
@@ -45,28 +43,10 @@ test "opens the current context with its default namespace" {
     }
 }
 
-priv fn listing(ns: str, resource: Resource) -> Listing fails { std.Malformed } {
-    .Cluster { target: Target { place: demo(ns)?, resource: resource.clone() } }
-}
-
-test "lists contexts, namespaces and pods as tables" {
-    provide { std.sys.Host } {
-        assert answer(.Rows { listing: .Contexts }) == "rows 2 under NAME"
-        assert answer(.Rows { listing: listing("shop", .Namespaces)? }) == "rows 3 under NAME"
-        assert answer(.Rows { listing: listing("shop", .Pods)? }) == "rows 3 under NAME"
-    }
-}
-
-test "a failure is reported with kubectl's final line" {
-    provide { std.sys.Host } {
-        assert answer(.Rows { listing: listing("broken", .Pods)? }) == "rows-failed: Unable to connect to the server: demo outage"
-    }
-}
-
 test "a missing kubectl is reported, not fatal" {
     provide { std.sys.Host } {
         let missing = Kubectl { program: "testdata/no-such-kubectl" }
-        assert summary(perform(missing, .Rows { listing: .Contexts })).starts_with("rows-failed: ")
+        assert summary(perform(missing, .Open { context: .None })) == "failed: testdata/no-such-kubectl: not found"
     }
 }
 
@@ -85,38 +65,6 @@ test "deletes, restarts and scales with exactly the expected commands" {
         assert answer(.DeletePod { place: demo("shop")?, name: pod }) == "done: Deleted api-1"
         assert answer(.Restart { place: demo("shop")?, workload: .Deployment, name: api.clone() }) == "done: Restarting api"
         assert answer(.Scale { place: demo("shop")?, workload: .Deployment, name: api, replicas: 5 }) == "done: Scaling api to 5"
-    }
-}
-
-test "queued listings are collapsed but no action is ever dropped" {
-    let queue: Vec<Request> = []
-    queue.push(.Rows { listing: .Contexts })
-    queue.push(.DeletePod { place: demo("shop")?, name: id.ObjectName.parse("api-1")? })
-    queue.push(.Rows { listing: listing("billing", .Pods)? })
-    queue.push(.Open { context: .None })
-    let kept = skip_superseded(move queue)
-    assert kept.len() == 3
-    assert kept[0] is .DeletePod { .. }
-    assert kept[1] is .Rows { .. }
-    assert kept[2] is .Open { .. }
-}
-
-
-priv fn pods_listed(workload: Workload, name: str) -> str needs { std.sys.Process } fails { std.Malformed } {
-    let resource: Resource = .PodsOf { workload, name: id.ObjectName.parse(name)? }
-    answer(.Rows { listing: listing("shop", resource)? })
-}
-
-test "lists only the pods a workload selects" {
-    provide { std.sys.Host } {
-        assert pods_listed(.Deployment, "api")? == "rows 2 under NAME"
-        assert pods_listed(.StatefulSet, "worker")? == "rows 1 under NAME"
-    }
-}
-
-test "a workload without a selector lists nothing rather than every pod" {
-    provide { std.sys.Host } {
-        assert pods_listed(.Deployment, "bare")? == "rows-failed: bare has no pod selector"
     }
 }
 

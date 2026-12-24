@@ -143,6 +143,11 @@ priv fn watch_vitals(mut s: State) {
     s.watched = move wanted
 }
 
+/// Whether the pods on screen are still to be measured for the first time.
+priv fn awaits_use(s: State) -> bool {
+    shows_pods(s) && !s.metrics.measured && s.metrics.usage_error.is_empty()
+}
+
 /// Shows new measurements in the list, if it is one of pods.
 priv fn show_metrics(mut s: State) {
     if !shows_pods(s) || !s.loaded { return }
@@ -151,7 +156,7 @@ priv fn show_metrics(mut s: State) {
         .Of { resource } => .Some(resource.clone()),
     }
     attach_metrics(mut s.entries, s.metrics)
-    s.columns = measure_columns(s.table, s.entries, resource)
+    s.columns = measure_columns(s.table, s.entries, resource, awaits_use(s))
     rearrange(mut s)
 }
 
@@ -162,7 +167,7 @@ priv fn load_rows(mut s: State, move table: Table) {
     }
     s.entries = read_entries(table, resource)
     if shows_pods(s) { attach_metrics(mut s.entries, s.metrics) }
-    s.columns = measure_columns(table, s.entries, resource)
+    s.columns = measure_columns(table, s.entries, resource, awaits_use(s))
     s.tally = tally_of(s.entries)
     // Without names there is nothing better than the order kubectl chose. An
     // empty answer has no columns at all, and says nothing about them.
@@ -209,7 +214,7 @@ priv fn turn_to(mut s: State, move page: Page) {
 
 priv fn watch(mut s: State) {
     if s.listing() is .Some(listing) {
-        s.outbox.push(.Rows { listing: listing.clone() })
+        s.list_outbox.push(.Show { listing: listing.clone() })
     }
 }
 
@@ -235,6 +240,7 @@ priv fn use_context(mut s: State, move name: id.ContextName) {
     // what comes next.
     s.place = .None
     turn_to(mut s, .Of { resource: .Namespaces })
+    s.list_outbox.push(.Stop)
     s.outbox.push(.Open { context: .Some(move name) })
 }
 

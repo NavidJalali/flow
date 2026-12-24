@@ -58,9 +58,6 @@ pub struct Kept {
 /// only a pod can be deleted, and only a workload restarted or scaled.
 pub enum Request {
     Open { context: Option<id.ContextName> }
-    Rows { listing: Listing }
-    /// Stop re-listing while something else is on screen.
-    Pause
     Yaml { target: Target, name: id.ObjectName }
     Describe { target: Target, name: id.ObjectName }
     /// The containers of the pod whose log is open.
@@ -84,7 +81,6 @@ pub enum Msg {
     Done { note: str }
     ChangeFailed { error: str }
     Failed { error: str }
-    Paused
     LogLines { session: u64, lines: Vec<str> }
     LogEnded { session: u64 }
     /// The container has not run before, so there is no such log.
@@ -169,6 +165,7 @@ pub struct State {
     chosen: Option<Place>
     /// Confirmed changes whose result has not come back yet.
     unfinished: u64
+    list_outbox: Vec<ListRequest>
     outbox: Vec<Request>
 }
 
@@ -222,6 +219,7 @@ pub fn State.new() -> State {
         memory: [],
         chosen: .None,
         unfinished: 0,
+        list_outbox: [],
         outbox,
     }
 }
@@ -237,7 +235,7 @@ pub fn State.target(s: State) -> Option<Target> {
     }
 }
 
-/// What the worker should be listing for this screen.
+/// What should be listed for this screen.
 pub fn State.listing(s: State) -> Option<Listing> {
     if s.page is .Contexts { return .Some(.Contexts) }
     match s.target() {
@@ -371,7 +369,6 @@ pub fn apply(mut s: State, move msg: Msg) {
             s.notice = .Problem { text: error.clone() }
         }
         .Failed { error } => s.notice = .Problem { text: error.clone() },
-        .Paused => {}
         .LogLines { session, lines } => {
             if s.log.name is .Some(_) && session == s.log.session { s.log.add(lines) }
         }
@@ -390,6 +387,8 @@ pub fn apply(mut s: State, move msg: Msg) {
         .MetricsFailed { place, usage, error } => {
             if s.metrics_place == Option<Place>.Some(place.clone()) {
                 if usage { s.metrics.usage_error = error.clone() } else { s.metrics.specs_error = error.clone() }
+                // The room kept for them is free again.
+                show_metrics(mut s)
             }
         }
         .Types { context, types } =>

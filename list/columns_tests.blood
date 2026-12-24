@@ -4,7 +4,7 @@ priv fn titles(text: str, resource: Resource, available: u64) -> str {
     let table = parse_table(text)
     let entries = read_entries(table, .Some(resource.clone()))
     let out: Vec<str> = []
-    for fitted in fit_columns(measure_columns(table, entries, .Some(resource.clone())), available) {
+    for fitted in fit_columns(measure_columns(table, entries, .Some(resource.clone()), false), available) {
         out.push("${column_title(table, fitted.column)}:${fitted.width}")
     }
     std.text.join(out, " ")
@@ -23,7 +23,7 @@ test "unknown types keep their own columns, losing the last ones first" {
 }
 
 test "a long name is shortened only once nothing else can go" {
-    let text = "NAME                                       STATUS   AGE\na-namespace-with-forty-characters-in-it-1  Active   3d\n"
+    let text = "NAME                                        STATUS   AGE\na-namespace-with-forty-characters-in-it-1   Active   3d\n"
     assert titles(text, .Namespaces, 80) == "NAME:41 HEALTH:8 AGE:5"
     assert titles(text, .Namespaces, 40) == "NAME:30 HEALTH:8"
 }
@@ -33,4 +33,52 @@ priv const EVENTS: str = "LAST SEEN   TYPE      REASON    OBJECT               M
 test "a long message is shortened, not dropped" {
     let events = try { Resource.parse("events")? } catch { std.Malformed { .. } => Resource.Pods }
     assert titles(EVENTS, events, 100) == "LAST SEEN:11 TYPE:7 REASON:8 OBJECT:18 MESSAGE:48"
+}
+
+priv fn use_titles(available: u64, awaiting: bool) -> str {
+    let table = parse_table("NAME                              READY   STATUS    RESTARTS      AGE   LABELS\nabcdefghijklmnopqrstuvwxyz-012345   1/1     Running   14 (5m ago)   3d    app=web\n".replace("NAME  ", "NAME    "))
+    let entries = read_entries(table, .Some(.Pods))
+    if !awaiting {
+        entries[0].cpu = Gauge { used: .Some(210), request: .None, limit: .Some(500), fullest: .Some(42) }
+        entries[0].memory = Gauge { used: .Some(490 * 1048576), request: .None, limit: .Some(512 * 1048576), fullest: .Some(95) }
+    }
+    let out: Vec<str> = []
+    for fitted in fit_columns(measure_columns(table, entries, .Some(.Pods), awaiting), available) {
+        let text = if fitted.brief { brief_text(table, entries[0], fitted.column) } else { cell_text(table, entries[0], fitted.column) }
+        assert text_width(text) <= fitted.width || fitted.column == Column.Name
+        out.push("${column_title(table, fitted.column)}${if fitted.brief { "-" } else { "" }}")
+    }
+    std.text.join(out, " ")
+}
+
+test "the app goes first, then restart times, then bars" {
+    assert use_titles(130, false) == "NAME APP HEALTH CPU MEMORY RESTARTS AGE"
+    assert use_titles(100, false) == "NAME HEALTH CPU MEMORY RESTARTS AGE"
+    assert use_titles(98, false) == "NAME HEALTH CPU MEMORY RESTARTS- AGE"
+    assert use_titles(87, false) == "NAME HEALTH CPU- MEMORY- RESTARTS AGE"
+}
+
+test "bars stay beside the longest names and apps" {
+    let app = "a-service-with-a-name-that-goes-on-and-on-and-on"
+    let table = parse_table("NAME                                                                READY   STATUS                   RESTARTS      AGE     LABELS\n$app-7d9f7c9b5-2xkqp   0/1     ContainerStatusUnknown   14 (5m ago)   5d12h   app=$app\n")
+    let entries = read_entries(table, .Some(.Pods))
+    entries[0].cpu = Gauge { used: .Some(210), request: .None, limit: .Some(2500), fullest: .Some(8) }
+    entries[0].memory = Gauge { used: .Some(490 * 1048576), request: .None, limit: .Some(2560 * 1048576), fullest: .Some(19) }
+    let fitted = fit_columns(measure_columns(table, entries, .Some(.Pods), false), 134)
+    let total: u64 = 0
+    for column in fitted {
+        assert !column.brief && column.column != Column.App
+        total += column.width + COLUMN_GAP
+    }
+    assert fitted.len() == 6 && total <= 134 + COLUMN_GAP
+}
+
+test "no column goes when measurements come in" {
+    for available in 60..140u64 {
+        let before = use_titles(available, true).replace("-", "")
+        let after = use_titles(available, false).replace("-", "")
+        for title in before.split(" ") {
+            assert after.contains(title)
+        }
+    }
 }
