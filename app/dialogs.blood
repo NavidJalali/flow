@@ -1,0 +1,120 @@
+/// Being in what covers the list for a while: a manifest, a description, vitals,
+/// and the questions asked before something is changed.
+namespace flow
+
+priv fn confirm(mut s: State, move request: Request, warning: str, ready: bool) {
+    s.pending = .Some(move request)
+    s.warning = warning.clone()
+    s.warning_ready = ready
+    s.mode = .Confirm
+}
+
+priv fn show_yaml(mut s: State, move target: Target, move name: id.ObjectName) {
+    s.mode = .Yaml
+    s.yaml_name = .Some(name.clone())
+    s.yaml_lines = []
+    s.yaml_top = 0
+    s.outbox.push(.Yaml { target: move target, name: move name })
+}
+
+priv fn show_description(mut s: State, move target: Target, move name: id.ObjectName) {
+    s.mode = .Describe
+    s.description = Description.none()
+    s.description.target = .Some(target.clone())
+    s.description.name = .Some(name.clone())
+    s.outbox.push(.Describe { target: move target, name: move name })
+}
+
+/// The view keeps `vitals_top` from going past the end.
+priv fn on_vitals_key(mut s: State, code: u32) {
+    if code == terminal.KEY_ESCAPE || code == 'q' || code == 'v' {
+        s.mode = .List
+    } else if code == terminal.KEY_ENTER {
+        if s.place is .Some(place) {
+            if s.vitals_name is .Some(name) { open_logs(mut s, place.clone(), name.clone()) }
+        }
+    } else if code == 'j' || code == terminal.KEY_DOWN {
+        s.vitals_top += 1
+    } else if code == 'k' || code == terminal.KEY_UP {
+        s.vitals_top = std.u64.saturating_sub(s.vitals_top, 1)
+    }
+}
+
+/// The view keeps `top` from going past the end.
+priv fn on_describe_key(mut s: State, code: u32) {
+    let top = s.description.top
+    if code == terminal.KEY_ESCAPE || code == 'q' {
+        s.description = Description.none()
+        s.mode = .List
+    } else if code == 'e' {
+        if s.description.text.events is .Some(line) {
+            s.description.wanted = .Some(line)
+        } else if s.description.loaded {
+            s.notice = .Hint { text: "kubectl shows no events for this." }
+        }
+    } else if code == 'j' || code == terminal.KEY_DOWN {
+        s.description.top = top + 1
+    } else if code == 'k' || code == terminal.KEY_UP {
+        s.description.top = std.u64.saturating_sub(top, 1)
+    } else if code == terminal.KEY_PAGE_DOWN || code == ' ' {
+        s.description.top = top + s.page_size
+    } else if code == terminal.KEY_PAGE_UP {
+        s.description.top = std.u64.saturating_sub(top, s.page_size)
+    } else if code == 'g' || code == terminal.KEY_HOME {
+        s.description.top = 0
+    } else if code == 'G' || code == terminal.KEY_END {
+        s.description.top = std.u64.MAX / 2
+    }
+}
+
+priv fn on_yaml_key(mut s: State, code: u32) {
+    let last = if s.yaml_lines.is_empty() { 0 } else { s.yaml_lines.len() - 1 }
+    if code == terminal.KEY_ESCAPE || code == 'q' {
+        s.mode = .List
+    } else if code == 'j' || code == terminal.KEY_DOWN {
+        if s.yaml_top < last { s.yaml_top += 1 }
+    } else if code == 'k' || code == terminal.KEY_UP {
+        if s.yaml_top > 0 { s.yaml_top -= 1 }
+    } else if code == terminal.KEY_PAGE_DOWN || code == ' ' {
+        s.yaml_top = if s.yaml_top + s.page_size > last { last } else { s.yaml_top + s.page_size }
+    } else if code == terminal.KEY_PAGE_UP {
+        s.yaml_top = if s.yaml_top < s.page_size { 0 } else { s.yaml_top - s.page_size }
+    } else if code == 'g' || code == terminal.KEY_HOME {
+        s.yaml_top = 0
+    } else if code == 'G' || code == terminal.KEY_END {
+        s.yaml_top = if last < s.page_size { 0 } else { last - s.page_size + 1 }
+    }
+}
+
+priv fn on_scale_key(mut s: State, code: u32) {
+    if code == terminal.KEY_ESCAPE {
+        s.mode = .List
+    } else if code == terminal.KEY_BACKSPACE {
+        s.input = drop_last(s.input)
+    } else if code >= '0' && code <= '9' {
+        if s.input.len() < 4 { std.text.push_scalar(mut s.input, code) }
+    } else if code == terminal.KEY_ENTER && !s.input.is_empty() {
+        let wanted = try { std.num.parse_u64(s.input)? } catch {
+            std.Malformed { .. } => 0,
+            std.Overflow { .. } => 0,
+        }
+        if s.pending is .Some(.Scale { place, workload, name, replicas: _ }) {
+            let scale: Request = .Scale { place: place.clone(), workload, name: name.clone(), replicas: wanted }
+            confirm(mut s, move scale, "Replicas: ${s.current_replicas} -> $wanted", true)
+        }
+    }
+}
+
+priv fn on_confirm_key(mut s: State, code: u32) {
+    if code == 'n' || code == terminal.KEY_ESCAPE {
+        s.pending = .None
+        s.mode = .List
+    } else if code == 'y' && s.warning_ready {
+        if s.pending is .Some(request) {
+            s.outbox.push(request.clone())
+            s.unfinished += 1
+        }
+        s.pending = .None
+        s.mode = .List
+    }
+}

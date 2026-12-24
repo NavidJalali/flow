@@ -1,0 +1,446 @@
+/// Being in a list: which row is selected, moving, searching, changing page,
+/// and what the keys do to the selected row.
+namespace flow
+
+/// `None` for tables without a NAME column (such as events).
+priv fn entry_key(s: State, entry: Entry) -> Option<RowKey> {
+    match s.page {
+        .Contexts => match try id.ContextName.parse(entry.name) {
+            .Ok(name) => .Some(.Context { name: name.clone() }),
+            .Err(_) => .None,
+        },
+        .Of { .. } => match try id.ObjectName.parse(entry.name) {
+            .Ok(name) => .Some(.Object { name: name.clone() }),
+            .Err(_) => .None,
+        },
+    }
+}
+
+priv fn line_key(s: State, line: u64) -> Option<RowKey> {
+    match s.lines[line] {
+        .Heading { app, .. } => .Some(.Group { app: app.clone() }),
+        .Item { entry } => entry_key(s, s.entries[entry]),
+    }
+}
+
+/// Whether an entry is the context or namespace currently in use.
+pub fn is_in_use(s: State, entry: Entry) -> bool {
+    match entry_key(s, entry) {
+        .Some(key) => match in_use(s) {
+            .Some(current) => key == current,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn in_use(s: State) -> Option<RowKey> {
+    let place = match s.place {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    match s.page {
+        .Contexts => .Some(.Context { name: place.context.clone() }),
+        .Of { resource } => {
+            if !(resource is .Namespaces) { return .None }
+            match try id.ObjectName.parse(place.ns.as_str()) {
+                .Ok(name) => .Some(.Object { name: name.clone() }),
+                .Err(_) => .None,
+            }
+        }
+    }
+}
+
+/// The line that shows `key`, compared by name so that nothing is parsed.
+priv fn find_line(s: State, key: RowKey) -> Option<u64> {
+    let wanted = match key {
+        .Context { name } => name.as_str(),
+        .Object { name } => name.as_str(),
+        .Group { .. } => "",
+    }
+    for i in 0..s.lines.len() {
+        let same = match s.lines[i] {
+            .Heading { app, .. } => match key {
+                .Group { app: looked_for } => app == looked_for,
+                _ => false,
+            },
+            .Item { entry } => !wanted.is_empty() && s.entries[entry].name == wanted,
+        }
+        if same { return .Some(i) }
+    }
+    .None
+}
+
+/// Keeps the same object selected across changes; if it is gone, the
+/// selection stays at the same position.
+priv fn reselect(mut s: State) {
+    if s.lines.is_empty() {
+        s.cursor = 0
+        s.selected = .None
+        return
+    }
+    if s.selected is .Some(key) {
+        if find_line(s, key) is .Some(line) {
+            s.cursor = line
+            return
+        }
+    }
+    if s.cursor >= s.lines.len() { s.cursor = s.lines.len() - 1 }
+    s.selected = line_key(s, s.cursor)
+}
+
+/// Works out the lines again. Needed when the rows or the narrowing changed,
+/// and at no other time.
+priv fn rearrange(mut s: State) {
+    s.lines = arrange(s.table, s.entries, s.narrowing)
+    s.matched = 0
+    for line in s.lines {
+        match line {
+            .Heading { total, .. } => s.matched += total,
+            .Item { .. } => if !s.narrowing.by_app { s.matched += 1 },
+        }
+    }
+    reselect(mut s)
+}
+
+priv fn tally_of(entries: Vec<Entry>) -> Tally {
+    let tally = Tally {}
+    for entry in entries {
+        if entry.condition is .Some(condition) {
+            match condition.health {
+                .Failing => tally.failing += 1,
+                .Starting => tally.starting += 1,
+                .Healthy => tally.healthy += 1,
+                .Finished => tally.finished += 1,
+                .Unknown => tally.unknown += 1,
+            }
+        }
+    }
+    tally
+}
+
+priv fn shows_pods(s: State) -> bool {
+    match s.page {
+        .Contexts => false,
+        .Of { resource } => resource.is_pods(),
+    }
+}
+
+/// Has the pods on screen measured, and nothing when there are none.
+priv fn watch_vitals(mut s: State) {
+    let wanted: Option<Place> = if shows_pods(s) { s.place.clone() } else { .None }
+    if wanted == s.watched { return }
+    match wanted {
+        .Some(place) => {
+            s.vitals_outbox.push(.Watch { place: place.clone() })
+            if s.metrics_place != wanted {
+                s.metrics = Metrics.new()
+                s.metrics_place = .Some(place.clone())
+            }
+        }
+        .None => s.vitals_outbox.push(.Stop),
+    }
+    s.watched = move wanted
+}
+
+/// Shows new measurements in the list, if it is one of pods.
+priv fn show_metrics(mut s: State) {
+    if !shows_pods(s) || !s.loaded { return }
+    let resource: Option<Resource> = match s.page {
+        .Contexts => .None,
+        .Of { resource } => .Some(resource.clone()),
+    }
+    attach_metrics(mut s.entries, s.metrics)
+    s.columns = measure_columns(s.table, s.entries, resource)
+    rearrange(mut s)
+}
+
+priv fn load_rows(mut s: State, move table: Table) {
+    let resource: Option<Resource> = match s.page {
+        .Contexts => .None,
+        .Of { resource } => .Some(resource.clone()),
+    }
+    s.entries = read_entries(table, resource)
+    if shows_pods(s) { attach_metrics(mut s.entries, s.metrics) }
+    s.columns = measure_columns(table, s.entries, resource)
+    s.tally = tally_of(s.entries)
+    // Without names there is nothing better than the order kubectl chose. An
+    // empty answer has no columns at all, and says nothing about them.
+    if !table.columns.is_empty() && column_index(table, "NAME") is .None && s.narrowing.default_sort == SortBy.Name {
+        s.narrowing.default_sort = .AsListed
+        if s.narrowing.sort.by == SortBy.Name { s.narrowing.sort.by = .AsListed }
+    }
+    if s.narrowing.sort.by is .Column { title } {
+        if !table.columns.is_empty() && column_index(table, title) is .None { s.narrowing.unsort() }
+    }
+    s.table = move table
+    rearrange(mut s)
+}
+
+priv fn move_to(mut s: State, position: u64) {
+    if s.lines.is_empty() { return }
+    s.cursor = if position >= s.lines.len() { s.lines.len() - 1 } else { position }
+    s.selected = line_key(s, s.cursor)
+}
+
+/// Changes page. Each list keeps its own narrowing until flow exits.
+priv fn turn_to(mut s: State, move page: Page) {
+    let left = s.page.clone()
+    s.kept.retain { old => old.page != left }
+    if !s.narrowing.steps.is_empty() { s.kept.push(Kept { page: move left, narrowing: s.narrowing.clone() }) }
+    s.narrowing = Narrowing.everything(.Name)
+    for old in s.kept {
+        if old.page == page { s.narrowing = old.narrowing.clone() }
+    }
+    s.page = move page
+    s.table = Table { columns: [], rows: [] }
+    s.entries = []
+    s.lines = []
+    s.matched = 0
+    s.columns = []
+    s.tally = Tally {}
+    s.top = 0
+    s.loaded = false
+    s.cursor = 0
+    s.selected = .None
+    s.fetch_error = ""
+    watch_vitals(mut s)
+}
+
+priv fn watch(mut s: State) {
+    if s.listing() is .Some(listing) {
+        s.outbox.push(.Rows { listing: listing.clone() })
+    }
+}
+
+/// Lists a page, starting on the context or namespace already in use.
+priv fn show(mut s: State, move page: Page) {
+    turn_to(mut s, move page)
+    s.selected = in_use(s)
+    watch(mut s)
+}
+
+priv fn use_namespace(mut s: State, move ns: id.Namespace) {
+    if s.place is .Some(place) {
+        let choice = Place { context: place.context.clone(), ns }
+        remember(mut s.memory, choice.clone())
+        s.chosen = .Some(choice.clone())
+        s.place = .Some(move choice)
+        show(mut s, .Of { resource: .Pods })
+    }
+}
+
+priv fn use_context(mut s: State, move name: id.ContextName) {
+    // Nothing can be done in a cluster until it has opened; its namespaces are
+    // what comes next.
+    s.place = .None
+    turn_to(mut s, .Of { resource: .Namespaces })
+    s.outbox.push(.Open { context: .Some(move name) })
+}
+
+/// The page a key leads to.
+priv fn page_for(s: State, code: u32) -> Option<Page> {
+    if code == 'c' { return .Some(.Contexts) }
+    if code == 'n' { return .Some(.Of { resource: .Namespaces }) }
+    if code == '1' { return .Some(.Of { resource: .Pods }) }
+    if code == '2' { return .Some(.Of { resource: .Deployments }) }
+    if code == '3' { return .Some(.Of { resource: .StatefulSets }) }
+    if code != terminal.KEY_TAB { return .None }
+    let next: Page = match s.page {
+        .Contexts => .Of { resource: .Namespaces },
+        .Of { resource } => match resource {
+            .Namespaces => .Of { resource: .Pods },
+            .Pods => .Of { resource: .Deployments },
+            .Deployments => .Of { resource: .StatefulSets },
+            .StatefulSets => .Contexts,
+            .PodsOf { .. } => .Of { resource: .Pods },
+            .Custom { .. } => .Of { resource: .Pods },
+        },
+    }
+    .Some(move next)
+}
+
+/// Takes away the newest narrowing first; from a workload's pods, then returns to it.
+priv fn go_back(mut s: State) {
+    if s.narrowing.undo_last() {
+        rearrange(mut s)
+    } else if s.page is .Of(.PodsOf { workload, name }) {
+        let left = name.clone()
+        let parent = workload.resource()
+        show(mut s, .Of { resource: move parent })
+        s.selected = .Some(.Object { name: move left })
+    }
+}
+
+priv fn group_by_app(mut s: State) {
+    if s.page is .Of { resource } {
+        if resource.is_pods() {
+            s.narrowing.toggle_grouping()
+            rearrange(mut s)
+            return
+        }
+    }
+    s.notice = .Hint { text: "Only pods can be grouped by app." }
+}
+
+/// Moving and filtering work the same on every list.
+priv fn on_table_key(mut s: State, code: u32) -> bool {
+    if code == 'j' || code == terminal.KEY_DOWN {
+        move_to(mut s, s.cursor + 1)
+    } else if code == 'k' || code == terminal.KEY_UP {
+        move_to(mut s, if s.cursor == 0 { 0 } else { s.cursor - 1 })
+    } else if code == 'g' || code == terminal.KEY_HOME {
+        move_to(mut s, 0)
+    } else if code == 'G' || code == terminal.KEY_END {
+        move_to(mut s, std.u64.MAX)
+    } else if code == terminal.KEY_PAGE_DOWN {
+        move_to(mut s, s.cursor + s.page_size)
+    } else if code == terminal.KEY_PAGE_UP {
+        move_to(mut s, if s.cursor < s.page_size { 0 } else { s.cursor - s.page_size })
+    } else if code == '/' {
+        s.mode = .Search
+    } else if code == 'f' || code == 'o' || code == ' ' {
+        open_list_menu(mut s, code)
+    } else if code == 'i' {
+        s.details_open = !s.details_open
+    } else if code == 'b' {
+        group_by_app(mut s)
+    } else if code == terminal.KEY_ESCAPE {
+        go_back(mut s)
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn on_list_key(mut s: State, code: u32) -> bool {
+    if code == 'q' { return true }
+    if code == '?' {
+        s.mode = .Help
+    } else if code == ':' {
+        open_palette(mut s)
+    } else if page_for(s, code) is .Some(page) {
+        go_to(mut s, page.clone())
+    } else if !on_table_key(mut s, code) {
+        on_row_key(mut s, code)
+    }
+    false
+}
+
+/// Keys that act on the selected row.
+priv fn on_row_key(mut s: State, code: u32) {
+    let selected = match s.selected {
+        .Some(key) => key.clone(),
+        .None => return,
+    }
+    match move selected {
+        .Group { app } => {
+            if code == terminal.KEY_ENTER {
+                s.narrowing.toggle_fold(app)
+                rearrange(mut s)
+            }
+        }
+        .Context { name } => {
+            if code == terminal.KEY_ENTER { use_context(mut s, move name) }
+        }
+        .Object { name } => {
+            if s.place is .Some(place) {
+                let here = place.clone()
+                on_object_key(mut s, here, name, code)
+            }
+        }
+    }
+}
+
+/// Enter goes into the selected object, where there is something to go into.
+priv fn enter(mut s: State, place: Place, resource: Resource, name: id.ObjectName) {
+    if resource is .Namespaces {
+        try { use_namespace(mut s, id.Namespace.parse(name.as_str())?) } catch {
+            std.Malformed { .. } => s.notice = .Problem { text: "Not a usable namespace: ${name.as_str()}" },
+        }
+    } else if resource.workload() is .Some(workload) {
+        show(mut s, .Of { resource: .PodsOf { workload, name: name.clone() } })
+    } else if resource.is_pods() {
+        open_logs(mut s, place, name)
+    } else {
+        s.notice = .Hint { text: "Nothing to open here. Press y for YAML." }
+    }
+}
+
+priv fn on_object_key(mut s: State, place: Place, name: id.ObjectName, code: u32) {
+    let target = match s.target() {
+        .Some(found) => found.clone(),
+        .None => return,
+    }
+    if code == terminal.KEY_ENTER {
+        enter(mut s, place, target.resource, name)
+    } else if code == 'y' {
+        show_yaml(mut s, move target, name.clone())
+    } else if code == 'D' {
+        show_description(mut s, move target, name.clone())
+    } else if code == 'v' && target.resource.is_pods() {
+        s.vitals_name = .Some(name.clone())
+        s.vitals_top = 0
+        s.mode = .Vitals
+    } else if code == 'd' && target.resource.is_pods() {
+        let delete: Request = .DeletePod { place: place.clone(), name: name.clone() }
+        confirm(mut s, move delete, "Checking who owns this pod...", false)
+        s.outbox.push(.Owner { place: place.clone(), name: name.clone() })
+    } else if target.resource.workload() is .Some(workload) {
+        if code == 'r' {
+            let restart: Request = .Restart { place: place.clone(), workload, name: name.clone() }
+            confirm(mut s, move restart, "Its pods will be replaced.", true)
+        } else if code == 's' {
+            s.current_replicas = wanted_replicas(s)
+            s.pending = .Some(.Scale { place: place.clone(), workload, name: name.clone(), replicas: s.current_replicas })
+            s.input = ""
+            s.mode = .Scale
+        }
+    }
+}
+
+/// The desired replica count of the selected workload.
+priv fn wanted_replicas(s: State) -> u64 {
+    if s.selected_entry() is .Some(i) {
+        if s.entries[i].replicas is .Some(replicas) { return replicas.wanted }
+    }
+    0
+}
+
+/// The list, or the log, narrows with every key typed.
+priv fn on_search_key(mut s: State, code: u32, in_log: bool) {
+    let text = if in_log { s.log.search.clone() } else { s.narrowing.search.clone() }
+    let back: Mode = if in_log { .Logs } else { .List }
+    if code == terminal.KEY_ENTER {
+        s.mode = back
+        return
+    } else if code == terminal.KEY_ESCAPE {
+        text = ""
+        s.mode = back
+    } else if code == terminal.KEY_BACKSPACE {
+        text = drop_last(text)
+    } else if is_printable(code) {
+        std.text.push_scalar(mut text, code)
+    } else {
+        return
+    }
+    if in_log {
+        s.log.set_search(text)
+        return
+    }
+    s.narrowing.set_search(text)
+    rearrange(mut s)
+}
+
+/// Only the context list makes sense before a context is open.
+priv fn go_to(mut s: State, move page: Page) {
+    if page is .Contexts || s.place is .Some(_) { show(mut s, move page) }
+}
+
+/// Whether health is a judgement here, rather than kubectl's own words.
+pub fn is_judged(page: Page) -> bool {
+    match page {
+        .Contexts => false,
+        .Of { resource } => !(resource is .Custom { .. }),
+    }
+}

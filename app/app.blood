@@ -1,0 +1,406 @@
+/// The application's behaviour: keys and kubectl results change the state, and
+/// anything that needs kubectl is queued in `outbox`. No I/O happens here.
+namespace flow
+
+@derive(std.Eq, Copy)
+pub enum Mode {
+    List
+    Search
+    /// Choosing from `State.menu`.
+    Menu
+    Yaml
+    /// What kubectl says about one object, with its events.
+    Describe
+    Scale
+    Confirm
+    Help
+    Logs
+    LogSearch
+    /// One entry of the log, whole.
+    LogEntry
+    /// What one pod uses.
+    Vitals
+}
+
+/// Which list is on screen. Contexts and namespaces are lists like any other.
+@derive(std.Eq)
+pub enum Page {
+    Contexts
+    Of { resource: Resource }
+}
+
+/// What identifies the selected row, so that it can be found again.
+@derive(std.Eq)
+pub enum RowKey {
+    Context { name: id.ContextName }
+    Object { name: id.ObjectName }
+    /// The heading of a group; `None` is the group of pods without a known app.
+    Group { app: Option<id.AppName> }
+}
+
+/// How many entries are in each state of health.
+@derive(Copy)
+pub struct Tally {
+    failing: u64 = 0
+    starting: u64 = 0
+    healthy: u64 = 0
+    finished: u64 = 0
+    unknown: u64 = 0
+}
+
+/// Narrowing set aside while another list is on screen.
+pub struct Kept {
+    page: Page
+    narrowing: Narrowing
+}
+
+/// Work for the kubectl worker. Each change names exactly what it may touch:
+/// only a pod can be deleted, and only a workload restarted or scaled.
+pub enum Request {
+    Open { context: Option<id.ContextName> }
+    Rows { listing: Listing }
+    /// Stop re-listing while something else is on screen.
+    Pause
+    Yaml { target: Target, name: id.ObjectName }
+    Describe { target: Target, name: id.ObjectName }
+    /// The containers of the pod whose log is open.
+    Containers { place: Place, name: id.ObjectName }
+    Owner { place: Place, name: id.ObjectName }
+    DeletePod { place: Place, name: id.ObjectName }
+    Restart { place: Place, workload: Workload, name: id.ObjectName }
+    Scale { place: Place, workload: Workload, name: id.ObjectName, replicas: u64 }
+}
+
+/// Results from the kubectl worker.
+pub enum Msg {
+    Opened { place: Place }
+    Rows { listing: Listing, table: Table }
+    RowsFailed { listing: Listing, error: str }
+    Yaml { target: Target, name: id.ObjectName, text: str }
+    Described { target: Target, name: id.ObjectName, text: str }
+    DescribeFailed { target: Target, name: id.ObjectName, error: str }
+    Containers { place: Place, name: id.ObjectName, roster: Roster }
+    Owner { place: Place, name: id.ObjectName, owner: Owner }
+    Done { note: str }
+    ChangeFailed { error: str }
+    Failed { error: str }
+    Paused
+    LogLines { session: u64, lines: Vec<str> }
+    LogEnded { session: u64 }
+    /// The container has not run before, so there is no such log.
+    NoPreviousRun { session: u64 }
+    Specs { place: Place, specs: Vec<NamedPod> }
+    Usage { place: Place, usage: Vec<Usage> }
+    /// `usage` tells which of the two could not be read.
+    MetricsFailed { place: Place, usage: bool, error: str }
+    Types { context: id.ContextName, types: Vec<ClusterType> }
+    TypesFailed { context: id.ContextName, error: str }
+}
+
+/// The line reporting how the last action went.
+pub enum Notice {
+    Quiet
+    Hint { text: str }
+    Success { text: str }
+    Problem { text: str }
+}
+
+pub struct State {
+    /// `None` while a context is still opening.
+    place: Option<Place>
+    page: Page
+    table: Table
+    loaded: bool
+    cursor: u64
+    selected: Option<RowKey>
+    /// The table's rows, understood. Read once, when they arrive.
+    entries: Vec<Entry>
+    /// What the list shows, already narrowed and in order.
+    lines: Vec<Line>
+    /// How many entries the narrowing leaves, including those in folded groups.
+    matched: u64
+    columns: Vec<Fitted>
+    tally: Tally
+    /// The first line on screen. The view keeps the cursor inside.
+    top: u64
+    details_open: bool
+    menu: Option<Menu>
+    look: Look
+    /// The theme to go back to if none is chosen from the menu.
+    look_before: Look
+    /// A choice that has not been written to disk yet.
+    look_chosen: Option<Look>
+    /// What the menu was opened from, and goes back to.
+    menu_over: Mode
+    narrowing: Narrowing
+    /// How the lists that are not on screen are narrowed.
+    kept: Vec<Kept>
+    mode: Mode
+    input: str
+    yaml_name: Option<id.ObjectName>
+    yaml_lines: Vec<str>
+    yaml_top: u64
+    description: Description
+    page_size: u64
+    /// The exact request a confirmation will send. The dialog is drawn from it.
+    pending: Option<Request>
+    current_replicas: u64
+    warning: str
+    warning_ready: bool
+    fetch_error: str
+    notice: Notice
+    log: LogView
+    metrics: Metrics
+    /// The place the metrics are of.
+    metrics_place: Option<Place>
+    /// What the collector was last told to measure.
+    watched: Option<Place>
+    vitals_outbox: Vec<VitalsRequest>
+    vitals_name: Option<id.ObjectName>
+    vitals_top: u64
+    log_outbox: Vec<LogRequest>
+    /// The types of the open context.
+    discovery: Discovery
+    /// Contexts whose types are wanted.
+    types_outbox: Vec<id.ContextName>
+    /// The namespace last chosen for each context.
+    memory: Vec<Place>
+    /// A choice that has not been written to disk yet.
+    chosen: Option<Place>
+    /// Confirmed changes whose result has not come back yet.
+    unfinished: u64
+    outbox: Vec<Request>
+}
+
+pub fn State.new() -> State {
+    let outbox: Vec<Request> = []
+    outbox.push(.Open { context: .None })
+    State {
+        place: .None,
+        page: .Of { resource: .Pods },
+        table: Table { columns: [], rows: [] },
+        loaded: false,
+        cursor: 0,
+        selected: .None,
+        entries: [],
+        lines: [],
+        matched: 0,
+        columns: [],
+        tally: Tally {},
+        top: 0,
+        details_open: true,
+        menu: .None,
+        look: .Blood,
+        look_before: .Blood,
+        look_chosen: .None,
+        menu_over: .List,
+        narrowing: Narrowing.everything(.Name),
+        kept: [],
+        mode: .List,
+        input: "",
+        yaml_name: .None,
+        yaml_lines: [],
+        yaml_top: 0,
+        description: Description.none(),
+        page_size: 10,
+        pending: .None,
+        current_replicas: 0,
+        warning: "",
+        warning_ready: false,
+        fetch_error: "",
+        notice: .Quiet,
+        log: LogView.new(),
+        metrics: Metrics.new(),
+        metrics_place: .None,
+        watched: .None,
+        vitals_outbox: [],
+        vitals_name: .None,
+        vitals_top: 0,
+        log_outbox: [],
+        discovery: .NotAsked,
+        types_outbox: [],
+        memory: [],
+        chosen: .None,
+        unfinished: 0,
+        outbox,
+    }
+}
+
+/// The resource list on screen, once a context is open.
+pub fn State.target(s: State) -> Option<Target> {
+    match s.page {
+        .Contexts => .None,
+        .Of { resource } => match s.place {
+            .Some(place) => .Some(Target { place: place.clone(), resource: resource.clone() }),
+            .None => .None,
+        },
+    }
+}
+
+/// What the worker should be listing for this screen.
+pub fn State.listing(s: State) -> Option<Listing> {
+    if s.page is .Contexts { return .Some(.Contexts) }
+    match s.target() {
+        .Some(target) => .Some(.Cluster { target: target.clone() }),
+        .None => .None,
+    }
+}
+
+/// The entry under the cursor, unless the cursor is on a heading.
+pub fn State.selected_entry(s: State) -> Option<u64> {
+    match s.lines.get_view(s.cursor) {
+        .Some(.Item { entry }) => .Some(entry),
+        _ => .None,
+    }
+}
+
+priv fn drop_last(text: str) -> str {
+    if text.is_empty() { return "" }
+    let end = text.floor_char_boundary(text.len() - 1)
+    let head: view str = text[0..end]
+    head.to_owned()
+}
+
+priv fn is_printable(code: u32) -> bool {
+    code >= ' ' && code <= '~'
+}
+
+/// Handles a key press and answers whether the app should quit.
+pub fn on_key(mut s: State, code: u32, mods: u8) -> bool {
+    if (mods & terminal.MOD_CTRL) != 0 { return code == 'c' }
+    s.notice = .Quiet
+    let looking = s.mode == Mode.List || s.mode == Mode.Logs || s.mode == Mode.LogEntry || s.mode == Mode.Vitals || s.mode == Mode.Yaml || s.mode == Mode.Describe
+    if looking && code == 't' {
+        s.look_before = s.look
+        open_menu(mut s, theme_menu(s.look))
+        return false
+    }
+    match s.mode {
+        .List => return on_list_key(mut s, code),
+        .Search => on_search_key(mut s, code, false),
+        .LogSearch => on_search_key(mut s, code, true),
+        .LogEntry => on_entry_key(mut s, code),
+        .Vitals => on_vitals_key(mut s, code),
+        .Menu => on_menu_key(mut s, code),
+        .Yaml => on_yaml_key(mut s, code),
+        .Describe => on_describe_key(mut s, code),
+        .Scale => on_scale_key(mut s, code),
+        .Confirm => on_confirm_key(mut s, code),
+        .Help => s.mode = .List,
+        .Logs => on_logs_key(mut s, code),
+    }
+    false
+}
+
+/// Whether a list result belongs to what is on screen now.
+priv fn is_current(s: State, listing: Listing) -> bool {
+    match s.listing() {
+        .Some(shown) => shown == listing,
+        .None => false,
+    }
+}
+
+priv fn is_pending_delete(s: State, place: Place, name: id.ObjectName) -> bool {
+    match s.pending {
+        .Some(.DeletePod { place: p, name: n }) => p == place && n == name,
+        _ => false,
+    }
+}
+
+priv fn is_showing_yaml(s: State, target: Target, name: id.ObjectName) -> bool {
+    if base_mode(s) != Mode.Yaml || s.yaml_name != Option<id.ObjectName>.Some(name.clone()) { return false }
+    match s.target() {
+        .Some(shown) => shown == target,
+        .None => false,
+    }
+}
+
+pub fn apply(mut s: State, move msg: Msg) {
+    match move msg {
+        .Opened { place } => {
+            // The user's last choice wins over the kubeconfig's default.
+            let opened = place.clone()
+            if recalled(s.memory, opened.context) is .Some(ns) { opened.ns = ns }
+            // Opening the same context again keeps its types.
+            if !s.discovery.is_of(opened.context) { ask_types(mut s, opened.context) }
+            s.place = .Some(move opened)
+            let page = s.page.clone()
+            show(mut s, move page)
+        }
+        .Rows { listing, table } => {
+            if is_current(s, listing) {
+                s.loaded = true
+                s.fetch_error = ""
+                load_rows(mut s, table.clone())
+            }
+        }
+        .RowsFailed { listing, error } => {
+            if is_current(s, listing) { s.fetch_error = error.clone() }
+        }
+        .Yaml { target, name, text } => {
+            if is_showing_yaml(s, target, name) {
+                let lines: Vec<str> = []
+                for line in text.lines() {
+                    lines.push(line.clone())
+                }
+                s.yaml_lines = move lines
+            }
+        }
+        .Described { target, name, text } => {
+            if s.description.is_of(target, name) { s.description.take(text) }
+        }
+        .DescribeFailed { target, name, error } => {
+            if s.description.is_of(target, name) { s.description.error = error.clone() }
+        }
+        .Containers { place, name, roster } => {
+            let shown = s.log.name == Option<id.ObjectName>.Some(name.clone()) && s.place == Option<Place>.Some(place.clone())
+            if shown { s.log.learn(roster.clone()) }
+        }
+        .Owner { place, name, owner } => {
+            if s.mode == Mode.Confirm && is_pending_delete(s, place, name) {
+                s.warning = owner_note(owner)
+                s.warning_ready = true
+            }
+        }
+        .Done { note } => {
+            s.unfinished = std.u64.saturating_sub(s.unfinished, 1)
+            s.notice = .Success { text: note.clone() }
+        }
+        .ChangeFailed { error } => {
+            s.unfinished = std.u64.saturating_sub(s.unfinished, 1)
+            s.notice = .Problem { text: error.clone() }
+        }
+        .Failed { error } => s.notice = .Problem { text: error.clone() },
+        .Paused => {}
+        .LogLines { session, lines } => {
+            if s.log.name is .Some(_) && session == s.log.session { s.log.add(lines) }
+        }
+        .Specs { place, specs } => {
+            if s.metrics_place == Option<Place>.Some(place.clone()) {
+                s.metrics.take_specs(specs)
+                show_metrics(mut s)
+            }
+        }
+        .Usage { place, usage } => {
+            if s.metrics_place == Option<Place>.Some(place.clone()) {
+                s.metrics.take_usage(usage)
+                show_metrics(mut s)
+            }
+        }
+        .MetricsFailed { place, usage, error } => {
+            if s.metrics_place == Option<Place>.Some(place.clone()) {
+                if usage { s.metrics.usage_error = error.clone() } else { s.metrics.specs_error = error.clone() }
+            }
+        }
+        .Types { context, types } =>
+            learn_types(mut s, context, .Found { context: context.clone(), types: types.clone() }),
+        .TypesFailed { context, error } =>
+            learn_types(mut s, context, .Failed { context: context.clone(), error: error.clone() }),
+        .LogEnded { session } => {
+            if session == s.log.session { s.log.ended = true }
+        }
+        .NoPreviousRun { session } => {
+            if session == s.log.session { s.log.no_run = true }
+        }
+    }
+}

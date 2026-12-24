@@ -1,0 +1,140 @@
+/// Being in a pod's log: opening it, choosing a container or run, and its keys.
+namespace flow
+
+/// Has the log that `s.log` is now of read.
+priv fn read_shown_log(mut s: State, place: Place) {
+    if s.log.name is .Some(name) {
+        let source = LogSource { place: place.clone(), name: name.clone(), container: s.log.container.clone(), run: s.log.run }
+        s.log_outbox.push(.Read { session: s.log.session, source })
+    }
+}
+
+/// The lines of the log left behind belong to an older session, so they are
+/// ignored, and the thread that sends them stops when it is asked for this one.
+priv fn turn_log(mut s: State, container: Option<id.ContainerName>, run: Run) {
+    if s.place is .Some(place) {
+        let here = place.clone()
+        s.log.turn_to(container, run)
+        read_shown_log(mut s, here)
+    }
+}
+
+priv fn ask_containers(mut s: State) {
+    if s.place is .Some(place) {
+        if s.log.name is .Some(name) { s.outbox.push(.Containers { place: place.clone(), name: name.clone() }) }
+    }
+}
+
+/// Offers the pod's containers, or says why there is nothing to choose.
+priv fn open_containers(mut s: State) {
+    match s.log.roster {
+        .Asked => s.notice = .Hint { text: "Still asking which containers this pod has." },
+        .Failed { error } => {
+            s.notice = .Problem { text: "Asking again for the containers: $error" }
+            s.log.roster = .Asked
+            ask_containers(mut s)
+        }
+        .Known { found } => {
+            if found.all.len() > 1 {
+                let menu = container_menu(found, s.log.container)
+                open_menu(mut s, move menu)
+            } else {
+                s.notice = .Hint { text: "This pod has only one container." }
+            }
+        }
+    }
+}
+
+/// Another container starts with its current run. The one on screen is left
+/// alone, unless reading it again could show more.
+priv fn choose_container(mut s: State, name: id.ContainerName) {
+    let chosen: Option<id.ContainerName> = .Some(name.clone())
+    if s.log.container == chosen && s.log.run == Run.Current && !s.log.ended { return }
+    turn_log(mut s, chosen, .Current)
+}
+
+priv fn open_logs(mut s: State, place: Place, name: id.ObjectName) {
+    s.mode = .Logs
+    s.log.open(name.clone())
+    read_shown_log(mut s, place)
+    ask_containers(mut s)
+    s.outbox.push(.Pause)
+}
+
+/// The list was left as it was, so it is back at once and then refreshed.
+priv fn close_logs(mut s: State) {
+    s.mode = .List
+    s.log.close()
+    s.log_outbox.push(.Stop)
+    watch(mut s)
+}
+
+priv fn open_entry(mut s: State) {
+    if s.log.entry_at(s.log.cursor) is .Some(entry) {
+        // It would be odd to come back somewhere else.
+        s.log.following = false
+        s.log.opened = .Some(entry.clone())
+        s.log.opened_top = 0
+        s.mode = .LogEntry
+    }
+}
+
+priv fn on_logs_key(mut s: State, code: u32) {
+    if code == terminal.KEY_ESCAPE {
+        if !s.log.undo_last() { close_logs(mut s) }
+    } else if code == 'q' {
+        close_logs(mut s)
+    } else if code == terminal.KEY_ENTER {
+        open_entry(mut s)
+    } else if code == '/' {
+        s.mode = .LogSearch
+    } else if code == 'f' {
+        if s.log.entries.is_empty() {
+            s.notice = .Hint { text: "Nothing to filter yet." }
+        } else {
+            open_menu(mut s, level_menu(s.log))
+        }
+    } else if code == 'p' {
+        let container = s.log.container.clone()
+        turn_log(mut s, container, if s.log.run == Run.Previous { .Current } else { .Previous })
+    } else if code == 'c' {
+        open_containers(mut s)
+    } else if code == 'w' {
+        s.log.wrap = !s.log.wrap
+    } else if code == 'r' {
+        s.log.raw = !s.log.raw
+    } else if code == 'k' || code == terminal.KEY_UP {
+        s.log.move_up(1)
+    } else if code == 'j' || code == terminal.KEY_DOWN {
+        s.log.move_down(1)
+    } else if code == terminal.KEY_PAGE_UP {
+        s.log.move_up(s.page_size)
+    } else if code == terminal.KEY_PAGE_DOWN || code == ' ' {
+        s.log.move_down(s.page_size)
+    } else if code == 'g' || code == terminal.KEY_HOME {
+        s.log.move_to(0)
+    } else if code == 'G' || code == terminal.KEY_END {
+        s.log.follow()
+    }
+}
+
+/// The view keeps `opened_top` from going past the end.
+priv fn on_entry_key(mut s: State, code: u32) {
+    let top = s.log.opened_top
+    if code == terminal.KEY_ESCAPE || code == 'q' || code == terminal.KEY_ENTER {
+        s.log.opened = .None
+        s.mode = .Logs
+    } else if code == 'k' || code == terminal.KEY_UP {
+        s.log.opened_top = std.u64.saturating_sub(top, 1)
+    } else if code == 'j' || code == terminal.KEY_DOWN {
+        s.log.opened_top = top + 1
+    } else if code == terminal.KEY_PAGE_UP {
+        s.log.opened_top = std.u64.saturating_sub(top, s.page_size)
+    } else if code == terminal.KEY_PAGE_DOWN || code == ' ' {
+        s.log.opened_top = top + s.page_size
+    } else if code == 'g' || code == terminal.KEY_HOME {
+        s.log.opened_top = 0
+    } else if code == 'G' || code == terminal.KEY_END {
+        s.log.opened_top = std.u64.MAX / 2
+    }
+}

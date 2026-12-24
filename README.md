@@ -124,32 +124,45 @@ lines belong together, so folding goes by how stack traces look.
 
 ## Layout
 
+Everything is in the `flow` namespace, apart from `flow.id`; the folders are only for finding things.
+Tests sit beside what they test.
+
 | File | Holds |
 |---|---|
-| `id.blood` | checked name types: context, namespace, object, resource |
-| `kube.blood` | kubectl command lines and output parsing |
-| `rows.blood` | reads rows into health, ages, counts and apps |
-| `narrow.blood` | search, filters, order and grouping |
-| `columns.blood` | which columns a list has and how they fit |
-| `menu.blood` | the palette, filter, sort and action menus |
-| `app.blood` | state and key handling, no I/O |
-| `memory.blood` | remembers namespaces and the theme between runs |
-| `view.blood` | drawing: the frame, logs, YAML and dialogs |
-| `view_list.blood` | drawing: the list and its details |
-| `view_menu.blood` | drawing: menus |
-| `view_log.blood` | drawing: logs |
-| `view_vitals.blood` | drawing: a pod's vitals |
-| `theme.blood` | the themes |
-| `worker.blood` | runs kubectl on its own thread |
-| `collector.blood` | measures pods on another thread |
-| `metrics.blood` | what pods use and asked for |
-| `logs.blood` | streams a pod's log on another thread |
-| `containers.blood` | which containers a pod has |
-| `describe.blood` | what kubectl says about one object: wrapping, events, position |
-| `view_describe.blood` | drawing: a description |
-| `logline.blood` | reads a log line, whatever its format |
-| `logview.blood` | the log on screen: folding, search, levels, position |
 | `main.blood` | wiring |
+| **`app/`** | **state and keys, no I/O** |
+| `app/app.blood` | the state, messages, and which screen a key goes to |
+| `app/list.blood` | being in a list: selection, moving, pages, actions on a row |
+| `app/logs.blood` | being in a log: opening it, its container and run |
+| `app/menus.blood` | being in a menu, and carrying out the choice |
+| `app/dialogs.blood` | YAML, descriptions, vitals, scaling and confirming |
+| `app/menu.blood` | the palette, filter, sort and action menus themselves |
+| `app/describe.blood` | what kubectl says about one object: wrapping, events, position |
+| `app/memory.blood` | remembers namespaces and the theme between runs |
+| **`kube/`** | **kubectl and what it says** |
+| `kube/id.blood` | checked name types: context, namespace, object, resource |
+| `kube/kube.blood` | kubectl command lines and output parsing |
+| `kube/types.blood` | which resource types a cluster has |
+| `kube/worker.blood` | runs kubectl on its own thread |
+| `kube/collector.blood` | measures pods on another thread |
+| `kube/metrics.blood` | what pods use and asked for |
+| `kube/containers.blood` | which containers a pod has |
+| **`list/`** | **what a list shows** |
+| `list/rows.blood` | reads rows into health, ages, counts and apps |
+| `list/narrow.blood` | search, filters, order and grouping |
+| `list/columns.blood` | which columns a list has and how they fit |
+| **`log/`** | **reading logs** |
+| `log/stream.blood` | streams a pod's log on another thread |
+| `log/line.blood` | reads a log line, whatever its format |
+| `log/view.blood` | the log on screen: folding, search, levels, position |
+| **`view/`** | **drawing** |
+| `view/view.blood` | the frame, YAML and dialogs |
+| `view/list.blood` | the list and its details |
+| `view/menu.blood` | menus |
+| `view/log.blood` | logs |
+| `view/vitals.blood` | a pod's vitals |
+| `view/describe.blood` | a description |
+| `view/theme.blood` | the themes |
 
 ## Develop
 

@@ -1,0 +1,187 @@
+/// Being in a menu: opening one, its keys, and carrying out what was chosen.
+namespace flow
+
+/// The namespace that a line such as `ns team-a` names.
+pub fn typed_namespace(line: str) -> Option<id.Namespace> {
+    let words = search_words(line)
+    if words.len() != 2 { return .None }
+    let of_namespace = match try Resource.parse(words[0].clone()) {
+        .Ok(resource) => resource is .Namespaces,
+        .Err(_) => false,
+    }
+    if !of_namespace { return .None }
+    (try id.Namespace.parse(words[1].clone())).ok()
+}
+
+/// `:ns team-a` switches namespace by name, for those who are not allowed to
+/// list them. Everything else is a choice in the palette.
+priv fn run_command(mut s: State, line: str) {
+    match typed_namespace(line) {
+        .Some(ns) => use_namespace(mut s, ns.clone()),
+        .None => s.notice = .Problem { text: "Unknown command: $line" },
+    }
+}
+
+priv fn ask_types(mut s: State, context: id.ContextName) {
+    s.discovery = .Asked { context: context.clone() }
+    s.types_outbox.push(context.clone())
+}
+
+priv fn open_palette(mut s: State) {
+    let menu = palette_menu(s.discovery)
+    if s.discovery is .Failed { context, error: _ } {
+        let again = context.clone()
+        ask_types(mut s, again)
+    }
+    open_menu(mut s, move menu)
+}
+
+/// Takes what was learned about a context's types, also into an open palette.
+priv fn learn_types(mut s: State, context: id.ContextName, move learned: Discovery) {
+    if !s.discovery.is_of(context) { return }
+    s.discovery = move learned
+    if s.menu is .Some(menu) {
+        if menu.kind == MenuKind.Palette { s.menu = .Some(refreshed_palette(menu, s.discovery)) }
+    }
+}
+
+priv fn open_menu(mut s: State, move menu: Menu) {
+    s.menu = .Some(move menu)
+    s.menu_over = s.mode
+    s.mode = .Menu
+}
+
+priv fn close_menu(mut s: State) {
+    s.menu = .None
+    s.mode = s.menu_over
+}
+
+/// The menus that depend on the rows: filters, order, and actions.
+priv fn open_list_menu(mut s: State, code: u32) {
+    let menu = if code == 'f' {
+        filter_menu(s.entries, s.tally, is_judged(s.page), s.narrowing)
+    } else if code == 'o' {
+        sort_menu(s.table, s.columns, s.narrowing)
+    } else {
+        match s.selected {
+            .Some(on) => action_menu(s.page, on),
+            .None => {
+                s.notice = .Hint { text: "Nothing is selected that can be acted on." }
+                return
+            }
+        }
+    }
+    if menu.items.is_empty() || s.entries.is_empty() && code != 'f' {
+        s.notice = .Hint { text: if code == 'f' { "Nothing to filter by here." } else { "Nothing to sort here." } }
+        return
+    }
+    open_menu(mut s, move menu)
+}
+
+/// Acts on the row the menu was opened for, wherever it is now.
+priv fn act_on(mut s: State, on: RowKey, key: u32) {
+    match find_line(s, on) {
+        .Some(line) => {
+            s.cursor = line
+            s.selected = .Some(on.clone())
+            on_row_key(mut s, key)
+        }
+        .None => s.notice = .Problem { text: "${row_label(on)} is no longer in the list" },
+    }
+}
+
+priv fn tick(mut s: State, filter: Filter) {
+    s.narrowing.toggle_filter(filter.clone())
+    rearrange(mut s)
+    if s.menu is .Some(open) {
+        let menu = open.clone()
+        for i in 0..menu.items.len() {
+            let same = match menu.items[i].choice {
+                .Narrow { filter: other } => other == filter,
+                _ => false,
+            }
+            if same { menu.items[i].ticked = s.narrowing.filters.contains(filter) }
+        }
+        s.menu = .Some(move menu)
+    }
+}
+
+priv fn choose(mut s: State, choice: Choice) {
+    if choice is .Narrow { filter } {
+        tick(mut s, filter)
+        return
+    }
+    if choice is .NarrowLog { level } {
+        s.log.toggle_level(level)
+        if s.menu is .Some(open) {
+            let menu = open.clone()
+            menu.items = level_menu(s.log).items
+            s.menu = .Some(move menu)
+        }
+        return
+    }
+    close_menu(mut s)
+    match choice {
+        .Go { page } => go_to(mut s, page.clone()),
+        .SortOn { by } => {
+            s.narrowing.sort_by(by.clone())
+            rearrange(mut s)
+        }
+        .Act { key, on } => act_on(mut s, on, key),
+        .Wear { look } => {
+            s.look = look
+            s.look_chosen = .Some(look)
+        }
+        .ReadLog { container } => choose_container(mut s, container),
+        .Narrow { .. } => {}
+        .NarrowLog { .. } => {}
+    }
+}
+
+/// `:ns team-a` is more than a choice, and so is anything nothing matches.
+priv fn enter_menu(mut s: State, menu: Menu) {
+    let line = menu.query.trim()
+    if menu.kind == MenuKind.Palette && (line.contains(" ") || menu.shown().is_empty()) {
+        close_menu(mut s)
+        run_command(mut s, line)
+    } else if menu.choice() is .Some(choice) {
+        choose(mut s, choice)
+    }
+}
+
+priv fn on_menu_key(mut s: State, code: u32) {
+    let menu = match s.menu {
+        .Some(open) => open.clone(),
+        .None => return,
+    }
+    if code == terminal.KEY_ESCAPE {
+        if menu.kind == MenuKind.Themes { s.look = s.look_before }
+        close_menu(mut s)
+        return
+    }
+    if code == terminal.KEY_ENTER || (code == ' ' && menu.kind.ticks()) {
+        enter_menu(mut s, menu)
+        return
+    }
+    if menu.kind == MenuKind.Actions && menu.direct(code) is .Some(choice) {
+        choose(mut s, choice)
+        return
+    }
+    if code == terminal.KEY_DOWN {
+        menu.move_down()
+    } else if code == terminal.KEY_UP {
+        menu.move_up()
+    } else if menu.kind != MenuKind.Actions {
+        if code == terminal.KEY_BACKSPACE {
+            let shorter = drop_last(menu.query)
+            menu.search(shorter)
+        } else if is_printable(code) {
+            let longer = menu.query.clone()
+            std.text.push_scalar(mut longer, code)
+            menu.search(longer)
+        }
+    }
+    // Themes are seen as they are gone through.
+    if menu.choice() is .Some(.Wear { look }) { s.look = look }
+    s.menu = .Some(move menu)
+}
