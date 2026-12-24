@@ -1,0 +1,449 @@
+/// What pods use, and what they asked for: kubectl's answers put together per
+/// container. `None` always means not known, never zero.
+namespace flow
+
+@derive(std.Eq, Copy)
+pub struct Cpu { milli: u64 }
+
+@derive(std.Eq, Copy)
+pub struct Memory { bytes: u64 }
+
+/// How much of something is used, requested and allowed. The amounts are
+/// thousandths of a core, or bytes.
+@derive(std.Eq, Copy)
+pub struct Gauge {
+    used: Option<u64>
+    request: Option<u64>
+    limit: Option<u64>
+    /// The use of the container closest to its own limit, in percent of it.
+    fullest: Option<u64>
+}
+
+pub struct LastExit {
+    words: str
+    code: str
+    at: str
+}
+
+pub struct ContainerVitals {
+    name: str
+    cpu: Gauge
+    memory: Gauge
+    /// Temporary storage. Its use is not known.
+    disk: Gauge
+    restarts: u64
+    last_exit: Option<LastExit>
+}
+
+/// One measurement of a whole pod.
+@derive(Copy)
+pub struct Sample {
+    cpu: u64
+    memory: u64
+}
+
+pub struct PodVitals {
+    containers: Vec<ContainerVitals>
+    /// Names of the volume claims it mounts.
+    claims: Vec<str>
+    /// Oldest first.
+    history: Vec<Sample>
+    /// Whether requests and limits were read, so that a missing one is missing.
+    specified: bool
+}
+
+pub struct NamedPod {
+    name: str
+    vitals: PodVitals
+}
+
+/// Everything known about the pods of one place.
+pub struct Metrics {
+    pods: Map<str, PodVitals>
+    /// Why use or limits could not be read, if so.
+    usage_error: str
+    specs_error: str
+    measured: bool
+}
+
+/// Half an hour, at one measurement every 15 seconds.
+pub const MAX_SAMPLES: u64 = 120
+
+/// Larger amounts are nonsense, and refusing them keeps sums from overflowing.
+const MAX_AMOUNT: f64 = 1.0e15
+
+/// Where the number at the start of `text` ends, counting an exponent.
+priv fn number_end(text: str) -> u64 {
+    let i: u64 = 0
+    while i < text.len() && (is_digit(text.byte(i)) || text.byte(i) == '.') { i += 1 }
+    if i + 1 < text.len() && lowered(text.byte(i)) == 'e' && is_digit(text.byte(i + 1)) {
+        i += 1
+        while i < text.len() && is_digit(text.byte(i)) { i += 1 }
+    }
+    i
+}
+
+/// Reads a number with a unit, where `unit` says how much one of it is.
+priv fn amount(text: str, unit: |str| -> Option<f64>) -> u64 fails { std.Malformed } {
+    let end = number_end(text)
+    if end == 0 { fail std.Malformed { at: 0 } }
+    let number = std.num.parse_f64(text[0..end].clone())?
+    let one = match unit(text[end..].clone()) {
+        .Some(found) => found,
+        .None => fail std.Malformed { at: end },
+    }
+    // The nudge undoes rounding, such as 0.29 * 1000 giving 289.99.
+    let total = number * one + 0.000001
+    if !(total >= 0.0 && total < MAX_AMOUNT) { fail std.Malformed { at: 0 } }
+    total.to_u64()
+}
+
+pub fn Cpu.parse(text: str) -> Cpu fails { std.Malformed } {
+    let milli = amount(text) { unit =>
+        match unit {
+            "" => Option<f64>.Some(1000.0),
+            "m" => .Some(1.0),
+            "u" => .Some(0.001),
+            "n" => .Some(0.000001),
+            "k" => .Some(1000000.0),
+            _ => .None,
+        }
+    }?
+    Cpu { milli }
+}
+
+pub fn Memory.parse(text: str) -> Memory fails { std.Malformed } {
+    let bytes = amount(text) { unit =>
+        match unit {
+            "" => Option<f64>.Some(1.0),
+            "m" => .Some(0.001),
+            "k" => .Some(1000.0),
+            "M" => .Some(1000000.0),
+            "G" => .Some(1000000000.0),
+            "T" => .Some(1000000000000.0),
+            "Ki" => .Some(1024.0),
+            "Mi" => .Some(1048576.0),
+            "Gi" => .Some(1073741824.0),
+            "Ti" => .Some(1099511627776.0),
+            _ => .None,
+        }
+    }?
+    Memory { bytes }
+}
+
+priv fn with_tenth(whole: u64, tenth: u64) -> str { if tenth == 0 { "$whole" } else { "$whole.$tenth" } }
+
+/// Thousandths of a core below one, and cores from there.
+pub fn Cpu.show(c: Cpu) -> str {
+    if c.milli < 1000 { return "${c.milli}m" }
+    with_tenth(c.milli / 1000, c.milli % 1000 / 100)
+}
+
+pub fn Memory.show(m: Memory) -> str {
+    let mega = m.bytes / 1048576
+    if mega == 0 && m.bytes > 0 { return "<1Mi" }
+    if mega < 1024 { return "${mega}Mi" }
+    let giga = mega / 1024
+    if giga >= 10 { "${giga}Gi" } else { "${with_tenth(giga, mega % 1024 * 10 / 1024)}Gi" }
+}
+
+pub fn Gauge.unknown() -> Gauge { Gauge { used: .None, request: .None, limit: .None, fullest: .None } }
+
+/// `part` in percent of `whole`.
+pub fn percent_of(part: u64, whole: u64) -> Option<u64> {
+    if whole == 0 { .None } else { .Some(part * 100 / whole) }
+}
+
+priv fn refill(mut g: Gauge) {
+    g.fullest = .None
+    if g.used is .Some(used) {
+        if g.limit is .Some(limit) { g.fullest = percent_of(used, limit) }
+    }
+}
+
+priv fn added(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(x + y),
+        (.Some(x), .None) => .Some(x),
+        (.None, y) => y,
+    }
+}
+
+/// A pod without a limit on every container has no limit of its own.
+priv fn sum_of(gauges: Vec<Gauge>) -> Gauge {
+    let total = Gauge.unknown()
+    let all_limited = !gauges.is_empty()
+    for g in gauges {
+        total.used = added(total.used, g.used)
+        total.request = added(total.request, g.request)
+        total.limit = added(total.limit, g.limit)
+        if g.limit is .None { all_limited = false }
+        if g.fullest is .Some(full) {
+            if full >= (total.fullest ?? 0) { total.fullest = .Some(full) }
+        }
+    }
+    if !all_limited { total.limit = .None }
+    total
+}
+
+pub fn PodVitals.new() -> PodVitals { PodVitals { containers: [], claims: [], history: [], specified: false } }
+
+pub fn PodVitals.cpu(p: PodVitals) -> Gauge {
+    let gauges: Vec<Gauge> = []
+    for c in p.containers {
+        gauges.push(c.cpu)
+    }
+    sum_of(gauges)
+}
+
+pub fn PodVitals.memory(p: PodVitals) -> Gauge {
+    let gauges: Vec<Gauge> = []
+    for c in p.containers {
+        gauges.push(c.memory)
+    }
+    sum_of(gauges)
+}
+
+priv fn cpu_amount(text: str) -> Option<u64> {
+    match try Cpu.parse(text) {
+        .Ok(cpu) => .Some(cpu.milli),
+        .Err(_) => .None,
+    }
+}
+
+priv fn memory_amount(text: str) -> Option<u64> {
+    match try Memory.parse(text) {
+        .Ok(memory) => .Some(memory.bytes),
+        .Err(_) => .None,
+    }
+}
+
+priv fn named_container(name: str) -> ContainerVitals {
+    ContainerVitals {
+        name: name.clone(),
+        cpu: Gauge.unknown(),
+        memory: Gauge.unknown(),
+        disk: Gauge.unknown(),
+        restarts: 0,
+        last_exit: .None,
+    }
+}
+
+priv fn word_at(words: Vec<str>, i: u64) -> str { words.get_cloned(i) ?? "" }
+
+/// Reads the name at `at` and the six amounts from `from`.
+priv fn container_of(words: Vec<str>, from: u64) -> ContainerVitals {
+    let c = named_container(word_at(words, 1))
+    c.cpu.request = cpu_amount(word_at(words, from))
+    c.memory.request = memory_amount(word_at(words, from + 1))
+    c.cpu.limit = cpu_amount(word_at(words, from + 2))
+    c.memory.limit = memory_amount(word_at(words, from + 3))
+    c.disk.request = memory_amount(word_at(words, from + 4))
+    c.disk.limit = memory_amount(word_at(words, from + 5))
+    c
+}
+
+priv fn add_state(mut vitals: PodVitals, words: Vec<str>) {
+    for i in 0..vitals.containers.len() {
+        if vitals.containers[i].name != word_at(words, 1) { continue }
+        vitals.containers[i].restarts = (try count_of(word_at(words, 2))).ok() ?? 0
+        let reason = word_at(words, 3)
+        let code = word_at(words, 4)
+        if reason.is_empty() && code.is_empty() { continue }
+        let words_for = if reason.is_empty() { "stopped" } else { condition_of(reason, .None).words }
+        vitals.containers[i].last_exit = .Some(LastExit { words: words_for, code, at: word_at(words, 5) })
+    }
+}
+
+/// Reads what `specs_args` prints: a line for each pod, container, state and
+/// volume, told apart by its first word.
+pub fn parse_specs(text: str) -> Vec<NamedPod> {
+    let pods: Vec<NamedPod> = []
+    for line in text.lines() {
+        let words = line.split("\t")
+        let kind = word_at(words, 0)
+        let name = word_at(words, 1)
+        if name.is_empty() { continue }
+        if kind == "P" {
+            let vitals = PodVitals.new()
+            vitals.specified = true
+            pods.push(NamedPod { name, vitals })
+            continue
+        }
+        if pods.is_empty() { continue }
+        let last = pods.len() - 1
+        if kind == "C" {
+            pods[last].vitals.containers.push(container_of(words, 2))
+        } else if kind == "I" && word_at(words, 2) == "Always" {
+            // The other init containers are done before the pod runs.
+            pods[last].vitals.containers.push(container_of(words, 3))
+        } else if kind == "S" {
+            add_state(mut pods[last].vitals, words)
+        } else if kind == "V" {
+            pods[last].vitals.claims.push(name)
+        }
+    }
+    pods
+}
+
+/// What one container uses.
+pub struct Usage {
+    pod: str
+    container: str
+    cpu: Option<u64>
+    memory: Option<u64>
+}
+
+pub fn parse_usage(text: str) -> Vec<Usage> {
+    let table = parse_table(text)
+    let out: Vec<Usage> = []
+    let pod_at = column_index(table, "POD")
+    let name_at = column_index(table, "NAME")
+    let cpu_at = column_index(table, "CPU(cores)")
+    let memory_at = column_index(table, "MEMORY(bytes)")
+    for row in table.rows {
+        let pod = cell_at(row, pod_at) ?? ""
+        if pod.is_empty() { continue }
+        out.push(Usage {
+            pod,
+            container: cell_at(row, name_at) ?? "",
+            cpu: cpu_amount(cell_at(row, cpu_at) ?? ""),
+            memory: memory_amount(cell_at(row, memory_at) ?? ""),
+        })
+    }
+    out
+}
+
+pub fn Metrics.new() -> Metrics {
+    Metrics { pods: Map.new(), usage_error: "", specs_error: "", measured: false }
+}
+
+pub fn Metrics.of(m: Metrics, pod: str) -> Option<PodVitals> { m.pods.lookup(pod) }
+
+priv fn set_used(mut c: ContainerVitals, cpu: Option<u64>, memory: Option<u64>) {
+    c.cpu.used = cpu
+    c.memory.used = memory
+    refill(mut c.cpu)
+    refill(mut c.memory)
+}
+
+/// The pods there are now, keeping what was measured of those already known.
+pub fn Metrics.take_specs(mut m: Metrics, specs: Vec<NamedPod>) {
+    let pods: Map<str, PodVitals> = Map.new()
+    for spec in specs {
+        let next = spec.vitals.clone()
+        if m.pods.remove(spec.name) is .Some(old) {
+            next.history = old.history.clone()
+            for was in old.containers {
+                for i in 0..next.containers.len() {
+                    if next.containers[i].name == was.name { set_used(mut next.containers[i], was.cpu.used, was.memory.used) }
+                }
+            }
+        }
+        pods.insert(spec.name.clone(), move next)
+    }
+    m.pods = move pods
+    m.specs_error = ""
+}
+
+/// Forgets the oldest once there are enough.
+priv fn add_sample(mut history: Vec<Sample>, sample: Sample) {
+    let kept: Vec<Sample> = Vec.with_capacity(MAX_SAMPLES)
+    for i in std.u64.saturating_sub(history.len() + 1, MAX_SAMPLES)..history.len() {
+        kept.push(history[i])
+    }
+    kept.push(sample)
+    history = move kept
+}
+
+/// A new measurement of every pod. Those left out are too new, or done.
+pub fn Metrics.take_usage(mut m: Metrics, usage: Vec<Usage>) {
+    let names = m.pods.keys()
+    let pods: Map<str, PodVitals> = Map.new()
+    for name in names {
+        if m.pods.remove(name) is .Some(old) {
+            let next = old
+            for c in mut next.containers {
+                set_used(mut c, .None, .None)
+            }
+            pods.insert(name.clone(), move next)
+        }
+    }
+    let at: u64 = 0
+    while at < usage.len() {
+        // kubectl lists a pod's containers one after another.
+        let name = usage[at].pod.clone()
+        let vitals = pods.remove(name) ?? PodVitals.new()
+        while at < usage.len() && usage[at].pod == name {
+            let known = false
+            for i in 0..vitals.containers.len() {
+                if vitals.containers[i].name == usage[at].container {
+                    set_used(mut vitals.containers[i], usage[at].cpu, usage[at].memory)
+                    known = true
+                }
+            }
+            if !known {
+                let fresh = named_container(usage[at].container)
+                set_used(mut fresh, usage[at].cpu, usage[at].memory)
+                vitals.containers.push(move fresh)
+            }
+            at += 1
+        }
+        let sample = Sample { cpu: vitals.cpu().used ?? 0, memory: vitals.memory().used ?? 0 }
+        add_sample(mut vitals.history, sample)
+        pods.insert(name, move vitals)
+    }
+    m.pods = move pods
+    m.usage_error = ""
+    m.measured = true
+}
+
+/// Five blocks. Anything above nothing fills at least one.
+pub fn bar(percent: u64) -> str {
+    let filled = std.num.min((percent + 10) / 20, 5)
+    if percent > 0 && filled == 0 { filled = 1 }
+    let out = ""
+    for i in 0..5u64 {
+        out.push(if i < filled { "▰" } else { "▱" })
+    }
+    out
+}
+
+/// The newest `width` values as a graph. The top is `ceiling`, or the highest
+/// value when that is zero.
+pub fn spark(values: Vec<u64>, ceiling: u64, width: u64) -> str {
+    let steps = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let first = std.u64.saturating_sub(values.len(), width)
+    let top = ceiling
+    if top == 0 {
+        for i in first..values.len() {
+            top = std.num.max(top, values[i])
+        }
+    }
+    let out = ""
+    for i in first..values.len() {
+        let step = if top == 0 { 0u64 } else { (std.num.min(values[i], top) * 7 + top / 2) / top }
+        out.push(steps[step])
+    }
+    out
+}
+
+pub fn usage_args(place: Place) -> Vec<str> { place_args(place, ["top", "pods", "--containers"]) }
+
+/// Only the few fields that are shown, so that a pod's environment is never
+/// printed. The server still reads whole pods.
+pub fn specs_args(place: Place) -> Vec<str> {
+    let amounts = r#"{"\t"}{.resources.requests.cpu}{"\t"}{.resources.requests.memory}{"\t"}{.resources.limits.cpu}{"\t"}{.resources.limits.memory}{"\t"}{.resources.requests.ephemeral-storage}{"\t"}{.resources.limits.ephemeral-storage}{"\n"}{end}"#
+    let state = r#"{"S\t"}{.name}{"\t"}{.restartCount}{"\t"}{.lastState.terminated.reason}{"\t"}{.lastState.terminated.exitCode}{"\t"}{.lastState.terminated.finishedAt}{"\n"}{end}"#
+    let path = r#"jsonpath={range .items[*]}{"P\t"}{.metadata.name}{"\n"}"#
+    path.push(r#"{range .spec.containers[*]}{"C\t"}{.name}"#)
+    path.push(amounts)
+    path.push(r#"{range .spec.initContainers[*]}{"I\t"}{.name}{"\t"}{.restartPolicy}"#)
+    path.push(amounts)
+    path.push("{range .status.containerStatuses[*]}")
+    path.push(state)
+    path.push("{range .status.initContainerStatuses[*]}")
+    path.push(state)
+    path.push(r#"{range .spec.volumes[*]}{"V\t"}{.persistentVolumeClaim.claimName}{"\n"}{end}{end}"#)
+    place_args(place, ["get", "pods", "-o", path])
+}

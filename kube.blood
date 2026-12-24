@@ -1,0 +1,331 @@
+/// Pure knowledge about kubectl: command lines and how to read their output.
+namespace flow
+
+/// A cluster and a namespace in it. Every cluster command carries one, so it
+/// can never follow a context switch made somewhere else.
+@derive(std.Eq)
+pub struct Place {
+    context: id.ContextName
+    ns: id.Namespace
+}
+
+/// The resource types that can be restarted and scaled.
+@derive(std.Eq, Copy)
+pub enum Workload {
+    Deployment
+    StatefulSet
+}
+
+/// A resource type in a namespace's cluster.
+@derive(std.Eq)
+pub enum Resource {
+    Namespaces
+    Pods
+    Deployments
+    StatefulSets
+    /// The pods one workload selects.
+    PodsOf { workload: Workload, name: id.ObjectName }
+    Custom { name: id.ResourceName }
+}
+
+/// A resource type seen from a particular place.
+@derive(std.Eq)
+pub struct Target {
+    place: Place
+    resource: Resource
+}
+
+/// What is on screen, and therefore what the worker lists. Contexts come from
+/// the kubeconfig, so they need no cluster.
+@derive(std.Eq)
+pub enum Listing {
+    Contexts
+    Cluster { target: Target }
+}
+
+/// Who owns a pod, which decides what deleting it means.
+pub enum Owner {
+    Nobody
+    Replaces { label: str }
+    MayNotReplace { label: str }
+    Unknown
+}
+
+pub struct Row {
+    cells: Vec<str>
+}
+
+pub struct Table {
+    columns: Vec<str>
+    rows: Vec<Row>
+}
+
+/// Byte offset of the `rune`-th character of `line`, or its length.
+/// kubectl aligns columns by characters, not bytes.
+priv fn byte_offset(line: str, rune: u64) -> u64 {
+    let seen: u64 = 0
+    for i in 0..line.len() {
+        if (line.byte(i) & 0xC0) != 0x80 {
+            if seen == rune { return i }
+            seen += 1
+        }
+    }
+    line.len()
+}
+
+/// Character positions where header titles start. Titles such as
+/// `NOMINATED NODE` contain one space; columns are separated by at least two.
+priv fn column_starts(header: str) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    let rune: u64 = 0
+    let spaces: u64 = 2
+    for c in header.chars() {
+        if c == ' ' {
+            spaces += 1
+        } else {
+            if spaces >= 2 { starts.push(rune) }
+            spaces = 0
+        }
+        rune += 1
+    }
+    starts
+}
+
+priv fn cells_of(line: str, starts: Vec<u64>) -> Vec<str> {
+    let cells: Vec<str> = []
+    for i in 0..starts.len() {
+        let from = byte_offset(line, starts[i])
+        let to = if i + 1 < starts.len() { byte_offset(line, starts[i + 1]) } else { line.len() }
+        let cell: view str = line[from..to]
+        cells.push(cell.trim())
+    }
+    cells
+}
+
+/// Reads the table `kubectl get` prints for any resource type.
+pub fn parse_table(text: str) -> Table {
+    let table = Table { columns: [], rows: [] }
+    let starts: Vec<u64> = []
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        if starts.is_empty() {
+            starts = column_starts(line)
+            table.columns = cells_of(line, starts)
+        } else {
+            table.rows.push(Row { cells: cells_of(line, starts) })
+        }
+    }
+    table
+}
+
+/// Reads a resource type as typed by the user, including kubectl's short names.
+pub fn Resource.parse(input: str) -> Resource fails { std.Malformed } {
+    let name = input.trim()
+    if name == "ns" || name == "namespace" || name == "namespaces" { return .Namespaces }
+    if name == "po" || name == "pod" || name == "pods" { return .Pods }
+    if name == "deploy" || name == "deployment" || name == "deployments" { return .Deployments }
+    if name == "sts" || name == "statefulset" || name == "statefulsets" { return .StatefulSets }
+    .Custom { name: id.ResourceName.parse(name)? }
+}
+
+pub fn Workload.kubectl(w: Workload) -> str {
+    match w {
+        .Deployment => "deployments",
+        .StatefulSet => "statefulsets",
+    }
+}
+
+pub fn Resource.kubectl(r: Resource) -> str {
+    match r {
+        .Namespaces => "namespaces",
+        .Pods => "pods",
+        .PodsOf { .. } => "pods",
+        .Deployments => "deployments",
+        .StatefulSets => "statefulsets",
+        .Custom { name } => name.as_str(),
+    }
+}
+
+/// Whether the rows are pods, which can be deleted.
+pub fn Resource.is_pods(r: Resource) -> bool {
+    r is .Pods || r is .PodsOf { .. }
+}
+
+/// The list a workload is found in.
+pub fn Workload.resource(w: Workload) -> Resource {
+    match w {
+        .Deployment => .Deployments,
+        .StatefulSet => .StatefulSets,
+    }
+}
+
+/// Which workload a list holds, if its rows can be restarted and scaled.
+pub fn Resource.workload(r: Resource) -> Option<Workload> {
+    match r {
+        .Deployments => .Some(.Deployment),
+        .StatefulSets => .Some(.StatefulSet),
+        _ => .None,
+    }
+}
+
+priv fn base_args(context: id.ContextName) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("--context")
+    args.push(context.as_str())
+    args.push("--request-timeout=15s")
+    args
+}
+
+priv fn place_args(place: Place, rest: [str]) -> Vec<str> {
+    let args = base_args(place.context)
+    args.push("-n")
+    args.push(place.ns.as_str())
+    for word in rest {
+        args.push(word.clone())
+    }
+    args
+}
+
+/// Pods come with their labels, which tell what app each belongs to.
+pub fn rows_args(target: Target) -> Vec<str> {
+    if target.resource.is_pods() { return place_args(target.place, ["get", "pods", "--show-labels"]) }
+    place_args(target.place, ["get", target.resource.kubectl()])
+}
+
+pub fn yaml_args(target: Target, name: id.ObjectName) -> Vec<str> {
+    place_args(target.place, ["get", target.resource.kubectl(), name.as_str(), "-o", "yaml"])
+}
+
+/// `type/name` in one word: given apart, kubectl takes a name it cannot find for
+/// the start of others, and describes those.
+pub fn describe_args(target: Target, name: id.ObjectName) -> Vec<str> {
+    place_args(target.place, ["describe", "${target.resource.kubectl()}/${name.as_str()}"])
+}
+
+pub fn selector_args(place: Place, workload: Workload, name: id.ObjectName) -> Vec<str> {
+    place_args(place, ["get", workload.kubectl(), name.as_str(), "-o", "jsonpath={.spec.selector}"])
+}
+
+/// The selector goes in one word, so that its value can never be read as a flag.
+pub fn owned_pods_args(place: Place, selector: str) -> Vec<str> {
+    place_args(place, ["get", "pods", "--selector=$selector", "--show-labels"])
+}
+
+priv fn text_of(value: std.json.Value, key: str) -> str fails { std.Malformed } {
+    if value.get_view(key) is .Some(member) {
+        if member.as_str() is .Some(text) { return text.clone() }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+/// One `matchExpressions` entry in kubectl's syntax.
+priv fn requirement(expression: std.json.Value) -> str fails { std.Malformed } {
+    let key = text_of(expression, "key")?
+    let operator = text_of(expression, "operator")?
+    if operator == "Exists" { return key }
+    if operator == "DoesNotExist" { return "!$key" }
+    if operator != "In" && operator != "NotIn" { fail std.Malformed { at: 0 } }
+    let values: Vec<str> = []
+    if expression.get_view("values") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) {
+                if item.as_str() is .Some(text) { values.push(text.clone()) }
+            }
+        }
+    }
+    if values.is_empty() { fail std.Malformed { at: 0 } }
+    let word = if operator == "In" { "in" } else { "notin" }
+    "$key $word (${std.text.join(values, ",")})"
+}
+
+/// Turns a workload's `.spec.selector` into a `--selector` value. An empty one
+/// is refused: kubectl would list every pod, as if they all belonged.
+pub fn label_selector(json: str) -> str fails { std.Malformed } {
+    let root = try { std.json.Value.parse(json)? } catch {
+        std.json.Bad { .. } => fail std.Malformed { at: 0 },
+    }
+    let parts: Vec<str> = []
+    if root.get_view("matchLabels") is .Some(labels) {
+        if labels is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if values[i].as_str() is .Some(text) { parts.push("${keys[i]}=$text") }
+            }
+        }
+    }
+    if root.get_view("matchExpressions") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(expression) { parts.push(requirement(expression.clone())?) }
+        }
+    }
+    if parts.is_empty() { fail std.Malformed { at: 0 } }
+    std.text.join(parts, ",")
+}
+
+pub fn delete_pod_args(place: Place, name: id.ObjectName) -> Vec<str> {
+    place_args(place, ["delete", "pods", name.as_str(), "--wait=false"])
+}
+
+pub fn restart_args(place: Place, workload: Workload, name: id.ObjectName) -> Vec<str> {
+    place_args(place, ["rollout", "restart", "${workload.kubectl()}/${name.as_str()}"])
+}
+
+pub fn scale_args(place: Place, workload: Workload, name: id.ObjectName, replicas: u64) -> Vec<str> {
+    place_args(place, ["scale", "${workload.kubectl()}/${name.as_str()}", "--replicas=$replicas"])
+}
+
+pub fn owner_args(place: Place, name: id.ObjectName) -> Vec<str> {
+    let path = "jsonpath={.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}"
+    place_args(place, ["get", "pods", name.as_str(), "-o", path])
+}
+
+pub fn types_args(context: id.ContextName) -> Vec<str> {
+    let args = base_args(context)
+    args.push("api-resources")
+    args.push("--verbs=list")
+    args
+}
+
+pub fn default_namespace_args(context: id.ContextName) -> Vec<str> {
+    let args = base_args(context)
+    args.push("config")
+    args.push("view")
+    args.push("--minify")
+    args.push("-o")
+    args.push("jsonpath={..namespace}")
+    args
+}
+
+pub fn lines_of(text: str, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        if line.starts_with(prefix) {
+            let rest: view str = line[prefix.len()..]
+            out.push(rest.to_owned())
+        } else {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// Reads the `Kind/name` that `owner_args` prints.
+pub fn parse_owner(text: str) -> Owner {
+    let label = text.trim()
+    if label == "/" || label.is_empty() { return .Nobody }
+    if label.starts_with("ReplicaSet/") || label.starts_with("StatefulSet/") || label.starts_with("DaemonSet/") {
+        .Replaces { label: label.clone() }
+    } else {
+        .MayNotReplace { label: label.clone() }
+    }
+}
+
+pub fn owner_note(owner: Owner) -> str {
+    match owner {
+        .Nobody => "No owner: this pod will NOT come back.",
+        .Replaces { label } => "$label will create a replacement.",
+        .MayNotReplace { label } => "Owned by $label, which may not replace it.",
+        .Unknown => "Could not check the owner; it may not come back.",
+    }
+}

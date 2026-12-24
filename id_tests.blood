@@ -1,0 +1,59 @@
+namespace flow
+
+priv fn context_ok(raw: str) -> bool {
+    (try id.ContextName.parse(raw)).is_ok()
+}
+
+priv fn namespace_ok(raw: str) -> bool {
+    (try id.Namespace.parse(raw)).is_ok()
+}
+
+priv fn object_ok(raw: str) -> bool {
+    (try id.ObjectName.parse(raw)).is_ok()
+}
+
+priv fn resource_ok(raw: str) -> bool {
+    (try id.ResourceName.parse(raw)).is_ok()
+}
+
+test "context names may be free-form but never look like a flag" {
+    assert context_ok("arn:aws:eks:eu-west-1:1:cluster/prod")
+    assert context_ok("admin@kind")
+    assert !context_ok("")
+    assert !context_ok("--kubeconfig=/tmp/x")
+}
+
+test "namespaces are lowercase DNS labels" {
+    assert namespace_ok("team-a")
+    assert !namespace_ok("")
+    assert !namespace_ok("-n")
+    assert !namespace_ok("Team A")
+}
+
+test "object names are one word that cannot be a flag or a path" {
+    assert object_ok("api-7d9f-2xkqp")
+    assert object_ok("system:node-proxier")
+    assert !object_ok("")
+    assert !object_ok("--all")
+    assert !object_ok("a b")
+    assert !object_ok("pods/api")
+}
+
+test "resource names are exactly one kind" {
+    assert resource_ok("certificates.cert-manager.io")
+    assert !resource_ok("pods,secrets")
+    assert !resource_ok("all")
+    assert !resource_ok("-A")
+}
+
+test "container names are labels, never flags" {
+    assert (try id.ContainerName.parse("istio-proxy")).is_ok()
+    for raw in ["", "-c", "--previous", "a b", "app/x", "app=x", "App"] {
+        assert (try id.ContainerName.parse(raw)).is_err()
+    }
+}
+
+test "a parsed value gives its text back unchanged" {
+    let n = id.Namespace.parse("shop")?
+    assert n.as_str() == "shop"
+}

@@ -1,0 +1,139 @@
+namespace flow
+
+priv fn fake() -> Kubectl {
+    Kubectl { program: "testdata/fake-kubectl" }
+}
+
+priv fn demo(ns: str) -> Place fails { std.Malformed } {
+    Place { context: id.ContextName.parse("demo-a")?, ns: id.Namespace.parse(ns)? }
+}
+
+priv fn pods(ns: str) -> Target fails { std.Malformed } {
+    Target { place: demo(ns)?, resource: .Pods }
+}
+
+priv fn summary(msg: Msg) -> str {
+    match msg {
+        .Opened { place } => "opened ${place.context.as_str()} ${place.ns.as_str()}",
+        .Rows { listing, table } => "rows ${table.rows.len()} under ${table.columns[0]}",
+        .RowsFailed { listing, error } => "rows-failed: $error",
+        .Yaml { target, name, text } => "yaml ${name.as_str()} ${text.lines().len()}",
+        .Described { target: _, name, text } => "described ${name.as_str()} ${text.lines().len()}",
+        .DescribeFailed { target: _, name, error } => "describe-failed ${name.as_str()}: $error",
+        .Containers { place: _, name, roster } => match roster {
+            .Asked => "asked",
+            .Known { found } => "containers ${name.as_str()} ${found.all.len()}",
+            .Failed { error } => "containers-failed: $error",
+        },
+        .Owner { place, name, owner } => owner_note(owner),
+        .Done { note } => "done: $note",
+        .ChangeFailed { error } => "change-failed: $error",
+        .Failed { error } => "failed: $error",
+        _ => "other",
+    }
+}
+
+priv fn answer(move req: Request) -> str needs { std.sys.Process } {
+    summary(perform(fake(), move req))
+}
+
+test "opens the current context with its default namespace" {
+    provide { std.sys.Host } {
+        assert answer(.Open { context: .None }) == "opened demo-a shop"
+        let other = id.ContextName.parse("demo-b")?
+        assert answer(.Open { context: .Some(other) }) == "opened demo-b default"
+    }
+}
+
+priv fn listing(ns: str, resource: Resource) -> Listing fails { std.Malformed } {
+    .Cluster { target: Target { place: demo(ns)?, resource: resource.clone() } }
+}
+
+test "lists contexts, namespaces and pods as tables" {
+    provide { std.sys.Host } {
+        assert answer(.Rows { listing: .Contexts }) == "rows 2 under NAME"
+        assert answer(.Rows { listing: listing("shop", .Namespaces)? }) == "rows 3 under NAME"
+        assert answer(.Rows { listing: listing("shop", .Pods)? }) == "rows 3 under NAME"
+    }
+}
+
+test "a failure is reported with kubectl's final line" {
+    provide { std.sys.Host } {
+        assert answer(.Rows { listing: listing("broken", .Pods)? }) == "rows-failed: Unable to connect to the server: demo outage"
+    }
+}
+
+test "a missing kubectl is reported, not fatal" {
+    provide { std.sys.Host } {
+        let missing = Kubectl { program: "testdata/no-such-kubectl" }
+        assert summary(perform(missing, .Rows { listing: .Contexts })).starts_with("rows-failed: ")
+    }
+}
+
+test "reads a manifest and the owner of a pod" {
+    provide { std.sys.Host } {
+        let name = id.ObjectName.parse("api-7d9f-2xkqp")?
+        assert answer(.Yaml { target: pods("shop")?, name: name.clone() }) == "yaml api-7d9f-2xkqp 5"
+        assert answer(.Owner { place: demo("shop")?, name }) == "ReplicaSet/api-7d9f will create a replacement."
+    }
+}
+
+test "deletes, restarts and scales with exactly the expected commands" {
+    provide { std.sys.Host } {
+        let pod = id.ObjectName.parse("api-1")?
+        let api = id.ObjectName.parse("api")?
+        assert answer(.DeletePod { place: demo("shop")?, name: pod }) == "done: Deleted api-1"
+        assert answer(.Restart { place: demo("shop")?, workload: .Deployment, name: api.clone() }) == "done: Restarting api"
+        assert answer(.Scale { place: demo("shop")?, workload: .Deployment, name: api, replicas: 5 }) == "done: Scaling api to 5"
+    }
+}
+
+test "queued listings are collapsed but no action is ever dropped" {
+    let queue: Vec<Request> = []
+    queue.push(.Rows { listing: .Contexts })
+    queue.push(.DeletePod { place: demo("shop")?, name: id.ObjectName.parse("api-1")? })
+    queue.push(.Rows { listing: listing("billing", .Pods)? })
+    queue.push(.Open { context: .None })
+    let kept = skip_superseded(move queue)
+    assert kept.len() == 3
+    assert kept[0] is .DeletePod { .. }
+    assert kept[1] is .Rows { .. }
+    assert kept[2] is .Open { .. }
+}
+
+
+priv fn pods_listed(workload: Workload, name: str) -> str needs { std.sys.Process } fails { std.Malformed } {
+    let resource: Resource = .PodsOf { workload, name: id.ObjectName.parse(name)? }
+    answer(.Rows { listing: listing("shop", resource)? })
+}
+
+test "lists only the pods a workload selects" {
+    provide { std.sys.Host } {
+        assert pods_listed(.Deployment, "api")? == "rows 2 under NAME"
+        assert pods_listed(.StatefulSet, "worker")? == "rows 1 under NAME"
+    }
+}
+
+test "a workload without a selector lists nothing rather than every pod" {
+    provide { std.sys.Host } {
+        assert pods_listed(.Deployment, "bare")? == "rows-failed: bare has no pod selector"
+    }
+}
+
+test "describes any type, and says why it could not" {
+    provide { std.sys.Host } {
+        let pod = id.ObjectName.parse("api-7d9f-9mztr")?
+        assert answer(.Describe { target: pods("shop")?, name: pod }).starts_with("described api-7d9f-9mztr ")
+        let api = Target { place: demo("shop")?, resource: .Deployments }
+        assert answer(.Describe { target: api, name: id.ObjectName.parse("api")? }).starts_with("described api ")
+        assert answer(.Describe { target: pods("shop")?, name: id.ObjectName.parse("api")? }) == "describe-failed api: Error from server (NotFound): pods \"api\" not found"
+    }
+}
+
+test "asks for the containers of one pod" {
+    provide { std.sys.Host } {
+        assert answer(.Containers { place: demo("shop")?, name: id.ObjectName.parse("api-7d9f-9mztr")? }) == "containers api-7d9f-9mztr 4"
+        assert answer(.Containers { place: demo("shop")?, name: id.ObjectName.parse("worker-0")? }) == "containers worker-0 1"
+        assert answer(.Containers { place: demo("shop")?, name: id.ObjectName.parse("gone")? }).starts_with("containers-failed: Error from server (NotFound)")
+    }
+}

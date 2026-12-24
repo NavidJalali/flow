@@ -1,0 +1,214 @@
+namespace flow
+
+priv fn go(mut s: State, text: str) -> str {
+    let _ = press(mut s, ':')
+    type_text(mut s, text)
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.List
+    sent(mut s)
+}
+
+priv fn labels(menu: Menu) -> str {
+    let out: Vec<str> = []
+    for line in menu.shown() {
+        match line {
+            .Known { item } => out.push(menu.items[item].label.clone()),
+            .AsTyped { .. } => out.push("<${menu.query}>"),
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn open_labels(s: State) -> str {
+    match s.menu {
+        .Some(menu) => labels(menu),
+        .None => "no menu",
+    }
+}
+
+test "the palette finds types by part of a name, by short name, or as typed" {
+    let s = opened("api")?
+    assert go(mut s, "dep") == "rows c1 shop deployments"
+    assert go(mut s, "cm") == "rows c1 shop configmaps"
+    assert go(mut s, "ctx") == "rows contexts"
+    assert go(mut s, "vs") == "rows c1 shop vs"
+    assert go(mut s, "certificates.cert-manager.io") == "rows c1 shop certificates.cert-manager.io"
+    assert go(mut s, "ns team-x") == "rows c1 team-x pods"
+}
+
+test "an exact short name comes before longer names that contain it" {
+    let s = opened("api")?
+    assert go(mut s, "no") == "rows c1 shop nodes"
+    assert go(mut s, "po") == "rows c1 shop pods"
+}
+
+test "a typed type can be picked even when known ones match too" {
+    let s = opened("api")?
+    let _ = press(mut s, ':')
+    type_text(mut s, "jo")
+    assert open_labels(s) == "jobs, <jo>, cronjobs"
+    let _ = press(mut s, terminal.KEY_DOWN)
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "rows c1 shop jo"
+}
+
+test "escape leaves the palette without going anywhere" {
+    let s = opened("api")?
+    let _ = press(mut s, ':')
+    type_text(mut s, "dep")
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.List && s.menu is .None && sent(mut s) == ""
+}
+
+test "the filter menu offers what is there, ticks, and stays open" {
+    let s = two_apps()?
+    let _ = press(mut s, 'f')
+    assert open_labels(s) == "health: failing, health: healthy, has restarted, app: api, app: web"
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.Menu && s.lines.len() == 1
+    if s.menu is .Some(menu) {
+        assert menu.items[0].ticked && menu.items[0].note == "1"
+    }
+    let _ = press(mut s, terminal.KEY_DOWN)
+    let _ = press(mut s, ' ')
+    assert s.lines.len() == 3
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.List && s.narrowing.filters.len() == 2
+}
+
+test "a filter that no longer matches anything can be unticked" {
+    let s = two_apps()?
+    s.narrowing.toggle_filter(.OfApp { app: .Some(id.AppName.parse("gone")?) })
+    rearrange(mut s)
+    let _ = press(mut s, 'f')
+    assert open_labels(s).contains("app: gone")
+}
+
+test "letters search a menu, and arrows move in it" {
+    let s = two_apps()?
+    let _ = press(mut s, 'f')
+    type_text(mut s, "web")
+    assert open_labels(s) == "app: web"
+    type_text(mut s, "jk")
+    assert open_labels(s) == ""
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.narrowing.filters.is_empty()
+    let _ = press(mut s, terminal.KEY_BACKSPACE)
+    let _ = press(mut s, terminal.KEY_BACKSPACE)
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.narrowing.filters.len() == 1
+}
+
+test "the sort menu starts on the current column, so choosing it reverses" {
+    let s = two_apps()?
+    let _ = press(mut s, 'o')
+    assert open_labels(s) == "name, app, health, cpu, memory, restarts, age"
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.List && s.narrowing.sort.reversed
+    let _ = press(mut s, 'o')
+    type_text(mut s, "age")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.narrowing.sort.by == SortBy.Age && !s.narrowing.sort.reversed
+}
+
+test "actions are listed for the selected item, and their keys work" {
+    let s = opened("api")?
+    let _ = press(mut s, ' ')
+    assert open_labels(s) == "Logs, Vitals, YAML, Describe, Delete"
+    let _ = press(mut s, 'd')
+    assert s.mode == Mode.Confirm && sent(mut s) == "owner c1 shop api"
+    let w = on_workloads('2', "api")?
+    let _ = press(mut w, ' ')
+    assert open_labels(w) == "Pods, YAML, Describe, Restart, Scale"
+    let _ = press(mut w, terminal.KEY_DOWN)
+    let _ = press(mut w, terminal.KEY_ENTER)
+    assert sent(mut w) == "yaml deployments api"
+}
+
+test "an action never lands on another pod than the menu was opened for" {
+    let s = opened("api db")?
+    let _ = press(mut s, ' ')
+    feed(mut s, "aaa api db")
+    let _ = press(mut s, 'd')
+    assert sent(mut s) == "owner c1 shop api"
+    let t = opened("api db")?
+    let _ = press(mut t, ' ')
+    feed(mut t, "db")
+    let _ = press(mut t, 'd')
+    assert sent(mut t) == "" && t.mode == Mode.List
+    assert t.notice is .Problem { .. }
+}
+
+test "an empty list has no actions or filters to open" {
+    let s = opened("api")?
+    listing_text(mut s, "")
+    let _ = press(mut s, ' ')
+    let _ = press(mut s, 'f')
+    let _ = press(mut s, 'o')
+    assert s.mode == Mode.List
+}
+
+test "types that start with what was typed come first" {
+    let s = opened("api")?
+    assert go(mut s, "se") == "rows c1 shop services"
+    assert go(mut s, "sec") == "rows c1 shop secrets"
+}
+
+test "a type is never taken for another whose name contains it" {
+    let s = opened("api")?
+    assert go(mut s, "pv") == "rows c1 shop persistentvolumes"
+    assert go(mut s, "sc") == "rows c1 shop storageclasses"
+    assert go(mut s, "persistentvolume") == "rows c1 shop persistentvolumes"
+    assert go(mut s, "ingress") == "rows c1 shop ingresses"
+    assert go(mut s, "vice") == "rows c1 shop vice"
+}
+
+test "moving through the themes previews them, and escape puts the old one back" {
+    let s = opened("api")?
+    let before = s.look
+    let _ = press(mut s, 't')
+    assert s.mode == Mode.Menu && s.look == before
+    let _ = press(mut s, terminal.KEY_DOWN)
+    assert s.look != before
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.look == before && s.look_chosen is .None
+}
+
+test "a theme is found by name and kept with enter" {
+    let s = opened("api")?
+    let _ = press(mut s, 't')
+    type_text(mut s, "nord")
+    assert s.look == Look.Nord
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.List && s.look == Look.Nord
+    assert s.look_chosen == Option<Look>.Some(.Nord)
+    let _ = press(mut s, 't')
+    if s.menu is .Some(menu) { assert menu.items[menu.cursor].ticked }
+}
+
+test "searching for a theme there is not changes nothing" {
+    let s = opened("api")?
+    let before = s.look
+    let _ = press(mut s, 't')
+    type_text(mut s, "zzzz")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.look == before && s.mode == Mode.List
+}
+
+test "themes can be changed from a log, which stays open" {
+    let s = in_logs()?
+    let _ = press(mut s, 't')
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.Logs
+}
+
+test "a manifest that arrives while the themes are open is not lost" {
+    let s = opened("api")?
+    let _ = press(mut s, 'y')
+    let _ = press(mut s, 't')
+    let target = Target { place: place_of("c1", "shop")?, resource: .Pods }
+    apply(mut s, .Yaml { target, name: object("api")?, text: "kind: Pod\n" })
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.Yaml && s.yaml_lines.len() == 1
+}

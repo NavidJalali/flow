@@ -1,0 +1,398 @@
+/// How the list is narrowed: search, filters, order and grouping. Starts with
+/// everything shown, and everything it does can be undone step by step.
+namespace flow
+
+@derive(std.Eq)
+pub enum Filter {
+    OfHealth { health: Health }
+    /// `None` is for items that belong to no known app.
+    OfApp { app: Option<id.AppName> }
+    Restarted
+    NearMemoryLimit
+    NoMemoryLimit
+}
+
+@derive(std.Eq)
+pub enum SortBy {
+    /// The order kubectl printed.
+    AsListed
+    Name
+    App
+    Health
+    /// The share of replicas that are ready.
+    Ready
+    Cpu
+    Memory
+    Restarts
+    Age
+    /// By title, since a type may have other columns in another cluster.
+    Column { title: str }
+}
+
+@derive(std.Eq)
+pub struct Sort {
+    by: SortBy
+    reversed: bool
+}
+
+/// One way in which the list differs from showing everything.
+@derive(std.Eq)
+pub enum Step {
+    Search
+    Filtered { filter: Filter }
+    Sorted
+    Grouped
+}
+
+pub struct Narrowing {
+    search: str
+    filters: Vec<Filter>
+    sort: Sort
+    default_sort: SortBy
+    by_app: bool
+    folded: Vec<Option<id.AppName>>
+    /// What is active, oldest first.
+    steps: Vec<Step>
+}
+
+/// One line of the list.
+pub enum Line {
+    Heading { app: Option<id.AppName>, total: u64, failing: u64, folded: bool }
+    /// An index into the entries.
+    Item { entry: u64 }
+}
+
+pub fn Narrowing.everything(default_sort: SortBy) -> Narrowing {
+    Narrowing {
+        search: "",
+        filters: [],
+        sort: Sort { by: default_sort.clone(), reversed: false },
+        default_sort: default_sort.clone(),
+        by_app: false,
+        folded: [],
+        steps: [],
+    }
+}
+
+/// Makes `step` the newest one, or forgets it.
+priv fn record(mut n: Narrowing, move step: Step, active: bool) {
+    n.steps.retain { old => old != step }
+    if active { n.steps.push(move step) }
+}
+
+pub fn Narrowing.set_search(mut n: Narrowing, text: str) {
+    n.search = text.clone()
+    record(mut n, .Search, !text.trim().is_empty())
+}
+
+pub fn Narrowing.toggle_filter(mut n: Narrowing, move filter: Filter) {
+    let active = !n.filters.contains(filter)
+    if active {
+        n.filters.push(filter.clone())
+    } else {
+        n.filters.retain { old => old != filter }
+    }
+    record(mut n, .Filtered { filter: move filter }, active)
+}
+
+/// Sorts by a column; choosing the current one again reverses it.
+pub fn Narrowing.sort_by(mut n: Narrowing, move by: SortBy) {
+    if n.sort.by == by {
+        n.sort.reversed = !n.sort.reversed
+    } else {
+        // Whoever sorts by use is looking for the largest.
+        let largest_first = by == SortBy.Cpu || by == SortBy.Memory
+        n.sort = Sort { by: move by, reversed: largest_first }
+    }
+    let active = n.sort.reversed || n.sort.by != n.default_sort
+    record(mut n, .Sorted, active)
+}
+
+pub fn Narrowing.toggle_grouping(mut n: Narrowing) {
+    n.by_app = !n.by_app
+    n.folded.clear()
+    let active = n.by_app
+    record(mut n, .Grouped, active)
+}
+
+pub fn Narrowing.toggle_fold(mut n: Narrowing, app: Option<id.AppName>) {
+    if n.folded.contains(app) {
+        n.folded.retain { old => old != app }
+    } else {
+        n.folded.push(app.clone())
+    }
+}
+
+/// Goes back to the default order.
+pub fn Narrowing.unsort(mut n: Narrowing) {
+    n.sort = Sort { by: n.default_sort.clone(), reversed: false }
+    record(mut n, .Sorted, false)
+}
+
+/// Takes away the newest narrowing. False when everything is already shown.
+pub fn Narrowing.undo_last(mut n: Narrowing) -> bool {
+    if n.steps.is_empty() { return false }
+    let last = n.steps[n.steps.len() - 1].clone()
+    match last {
+        .Search => n.search = "",
+        .Filtered { filter } => n.filters.retain { old => old != filter },
+        .Sorted => n.sort = Sort { by: n.default_sort.clone(), reversed: false },
+        .Grouped => {
+            n.by_app = false
+            n.folded.clear()
+        }
+    }
+    record(mut n, last.clone(), false)
+    true
+}
+
+/// The words of a search, all of which must match.
+pub fn search_words(search: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for word in search.split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    words
+}
+
+priv fn has(needle: str, text: str) -> bool {
+    fuzzy.is_subseq(needle, text, .Fold)
+}
+
+/// Whether one word is found in any cell, in the plain words or in the app.
+/// Labels are left out: in text that long nearly anything matches.
+priv fn word_matches(table: Table, entry: Entry, labels: Option<u64>, word: str) -> bool {
+    for i in 0..table.columns.len() {
+        if labels == Option<u64>.Some(i) { continue }
+        if has(word, table.rows[entry.row].cells[i]) { return true }
+    }
+    if entry.condition is .Some(condition) {
+        if has(word, condition.words) { return true }
+    }
+    if entry.app is .Some(app) {
+        if has(word, app.as_str()) { return true }
+    }
+    false
+}
+
+/// Filters of one kind widen each other; different kinds must all hold.
+priv fn passes(entry: Entry, filters: Vec<Filter>) -> bool {
+    let health_asked = false
+    let health_met = false
+    let app_asked = false
+    let app_met = false
+    for filter in filters {
+        match filter {
+            .OfHealth { health } => {
+                health_asked = true
+                if entry.condition is .Some(condition) {
+                    if condition.health == health { health_met = true }
+                }
+            }
+            .OfApp { app } => {
+                app_asked = true
+                if entry.app == app { app_met = true }
+            }
+            .Restarted => {
+                let restarted = match entry.restarts {
+                    .Some(restarts) => restarts.count > 0,
+                    .None => false,
+                }
+                if !restarted { return false }
+            }
+            .NearMemoryLimit => if !entry.near_limit() { return false },
+            .NoMemoryLimit => if !entry.unlimited { return false },
+        }
+    }
+    (health_met || !health_asked) && (app_met || !app_asked)
+}
+
+priv fn severity(health: Health) -> u64 {
+    match health {
+        .Failing => 0,
+        .Starting => 1,
+        .Healthy => 2,
+        .Finished => 3,
+        .Unknown => 4,
+    }
+}
+
+priv fn compare_counts(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Reads a plain number or a duration.
+priv fn cell_number(cell: str) -> Option<u64> {
+    let number: Option<u64> = try std.num.parse_u64(cell)
+    if number is .Some(_) { return number }
+    match try Age.parse(cell) {
+        .Ok(age) => .Some(age.seconds),
+        .Err(_) => .None,
+    }
+}
+
+/// The number an entry is ordered by, for the columns that have one.
+priv fn sort_number(table: Table, entry: Entry, by: SortBy, column: Option<u64>) -> Option<u64> {
+    match by {
+        .Health => match entry.condition {
+            .Some(condition) => .Some(severity(condition.health)),
+            .None => .None,
+        },
+        .Ready => match entry.replicas {
+            .Some(replicas) => if replicas.wanted == 0 { .None } else { .Some(std.num.min(replicas.ready, replicas.wanted) * 1000 / replicas.wanted) },
+            .None => .None,
+        },
+        .Cpu => entry.cpu.used,
+        .Memory => entry.memory.used,
+        .Restarts => match entry.restarts {
+            .Some(restarts) => .Some(restarts.count),
+            .None => .None,
+        },
+        .Age => match entry.age {
+            .Some(age) => .Some(age.seconds),
+            .None => .None,
+        },
+        .Column { .. } => match column {
+            .Some(i) => cell_number(table.rows[entry.row].cells[i]),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// The text an entry is ordered by, empty when it has none.
+priv fn sort_text(table: Table, entry: Entry, by: SortBy, column: Option<u64>) -> str {
+    match by {
+        .Name => entry.name.clone(),
+        .App => match entry.app {
+            .Some(app) => app.as_str(),
+            .None => "",
+        },
+        .Column { .. } => match column {
+            .Some(i) => {
+                let cell = table.rows[entry.row].cells[i].clone()
+                if cell == "<none>" || cell == "<unknown>" { "" } else { cell }
+            }
+            .None => "",
+        },
+        _ => "",
+    }
+}
+
+/// What one entry is ordered by, worked out once rather than per comparison.
+struct SortKey {
+    entry: u64
+    number: Option<u64>
+    text: str
+}
+
+priv fn compare_keys(a: SortKey, b: SortKey, entries: Vec<Entry>, reversed: bool) -> std.Ordering {
+    let a_missing = a.number is .None && a.text.is_empty()
+    let b_missing = b.number is .None && b.text.is_empty()
+    // What has no value goes last whichever way the rest is ordered.
+    if a_missing != b_missing { return if a_missing { .Greater } else { .Less } }
+    let order: std.Ordering = match (a.number, b.number) {
+        (.Some(x), .Some(y)) => compare_counts(x, y),
+        (.Some(_), .None) => .Less,
+        (.None, .Some(_)) => .Greater,
+        (.None, .None) => std.text.cmp(a.text, b.text),
+    }
+    if order != std.Ordering.Equal { return if reversed { order.reverse() } else { order } }
+    std.text.cmp(entries[a.entry].name, entries[b.entry].name)
+}
+
+priv fn sort_entries(table: Table, entries: Vec<Entry>, move picked: Vec<u64>, sort: Sort) -> Vec<u64> {
+    if sort.by == SortBy.AsListed {
+        if sort.reversed { picked.reverse() }
+        return picked
+    }
+    let column: Option<u64> = match sort.by {
+        .Column { title } => column_index(table, title),
+        _ => .None,
+    }
+    let keys: Vec<SortKey> = Vec.with_capacity(picked.len())
+    for i in picked {
+        keys.push(SortKey {
+            entry: i,
+            number: sort_number(table, entries[i], sort.by, column),
+            text: sort_text(table, entries[i], sort.by, column),
+        })
+    }
+    keys.sort_by { a, b => compare_keys(a, b, entries, sort.reversed) }
+    let sorted: Vec<u64> = Vec.with_capacity(keys.len())
+    for key in keys {
+        sorted.push(key.entry)
+    }
+    sorted
+}
+
+struct Group {
+    app: Option<id.AppName>
+    failing: u64
+    members: Vec<u64>
+}
+
+priv fn is_failing(entry: Entry) -> bool {
+    match entry.condition {
+        .Some(condition) => condition.health == Health.Failing,
+        .None => false,
+    }
+}
+
+/// Groups in the order their first item comes, so that sorting orders them too.
+priv fn grouped(entries: Vec<Entry>, sorted: Vec<u64>, n: Narrowing) -> Vec<Line> {
+    let groups: Vec<Group> = []
+    let other = Group { app: .None, failing: 0, members: [] }
+    let places: Map<str, u64> = Map.new()
+    for i in sorted {
+        let failed: u64 = if is_failing(entries[i]) { 1 } else { 0 }
+        if entries[i].app is .Some(app) {
+            let place = match places.lookup(app.as_str()) {
+                .Some(found) => found,
+                .None => {
+                    places.insert(app.as_str(), groups.len())
+                    groups.push(Group { app: .Some(app.clone()), failing: 0, members: [] })
+                    groups.len() - 1
+                }
+            }
+            groups[place].failing += failed
+            groups[place].members.push(i)
+        } else {
+            other.failing += failed
+            other.members.push(i)
+        }
+    }
+    if !other.members.is_empty() { groups.push(move other) }
+    let lines: Vec<Line> = Vec.with_capacity(sorted.len() + groups.len())
+    for group in groups {
+        // A search must be able to find what is inside a folded group.
+        let folded = n.folded.contains(group.app) && n.search.trim().is_empty()
+        lines.push(.Heading { app: group.app.clone(), total: group.members.len(), failing: group.failing, folded })
+        if folded { continue }
+        for i in group.members {
+            lines.push(.Item { entry: i })
+        }
+    }
+    lines
+}
+
+/// The lines to show, in order.
+pub fn arrange(table: Table, entries: Vec<Entry>, n: Narrowing) -> Vec<Line> {
+    let words = search_words(n.search)
+    let labels = column_index(table, "LABELS")
+    let picked: Vec<u64> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        if !passes(entries[i], n.filters) { continue }
+        let found = for word in words {
+            if !word_matches(table, entries[i], labels, word) { break false }
+        } else { true }
+        if found { picked.push(i) }
+    }
+    let sorted = sort_entries(table, entries, move picked, n.sort)
+    if n.by_app { return grouped(entries, sorted, n) }
+    let lines: Vec<Line> = Vec.with_capacity(sorted.len())
+    for i in sorted {
+        lines.push(.Item { entry: i })
+    }
+    lines
+}

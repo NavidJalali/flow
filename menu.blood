@@ -1,0 +1,474 @@
+/// Menus: a list of choices that can be searched. The palette, the filters, the
+/// order and the actions are all menus, so new choices need no new screen space.
+namespace flow
+
+@derive(std.Eq, Copy)
+pub enum MenuKind {
+    Palette
+    Filters
+    Levels
+    Order
+    Actions
+    Themes
+    Containers
+}
+
+/// Whether choosing ticks an item and leaves the menu open.
+pub fn MenuKind.ticks(kind: MenuKind) -> bool { kind == MenuKind.Filters || kind == MenuKind.Levels }
+
+pub enum Choice {
+    Go { page: Page }
+    Narrow { filter: Filter }
+    NarrowLog { level: Level }
+    SortOn { by: SortBy }
+    Wear { look: Look }
+    ReadLog { container: id.ContainerName }
+    /// Presses `key` on exactly the row the menu was opened for.
+    Act { key: u32, on: RowKey }
+}
+
+pub struct MenuItem {
+    label: str
+    note: str
+    /// Other names that find it, such as kubectl's short ones.
+    aliases: Vec<str>
+    ticked: bool
+    choice: Choice
+}
+
+pub struct Menu {
+    kind: MenuKind
+    title: str
+    items: Vec<MenuItem>
+    query: str
+    /// A position among the items shown.
+    cursor: u64
+    /// A remark below the choices, or empty.
+    hint: str
+    /// Whether the palette has every type there is, so that a match is a better
+    /// guess than the text as typed.
+    complete: bool
+}
+
+/// Something that can be done with a row, and the key that does it directly.
+pub struct Action {
+    key: u32
+    key_name: str
+    label: str
+}
+
+priv fn menu_of(kind: MenuKind, title: str, move items: Vec<MenuItem>) -> Menu {
+    Menu { kind, title: title.clone(), items, query: "", cursor: 0, hint: "", complete: false }
+}
+
+priv fn page_item(label: str, note: str, aliases: str, move page: Page) -> MenuItem {
+    MenuItem { label: label.clone(), note: note.clone(), aliases: search_words(aliases), ticked: false, choice: .Go { page: move page } }
+}
+
+/// Resource types beside those flow treats specially: name, short names, group.
+priv const KNOWN_TYPES: [(str, str, str); 15] = [
+    ("daemonsets", "ds", "Workloads"),
+    ("jobs", "", "Workloads"),
+    ("cronjobs", "cj", "Workloads"),
+    ("replicasets", "rs", "Workloads"),
+    ("services", "svc", "Network"),
+    ("ingresses", "ing", "Network"),
+    ("endpoints", "ep", "Network"),
+    ("configmaps", "cm", "Config"),
+    ("secrets", "", "Config"),
+    ("persistentvolumeclaims", "pvc", "Storage"),
+    ("persistentvolumes", "pv", "Storage"),
+    ("storageclasses", "sc", "Storage"),
+    ("horizontalpodautoscalers", "hpa", "Workloads"),
+    ("nodes", "no", "Cluster"),
+    ("events", "ev", "Cluster"),
+]
+
+priv fn type_item(found: ClusterType) -> MenuItem {
+    let aliases: Vec<str> = []
+    aliases.push(found.singular.as_str())
+    for short in found.short_names {
+        aliases.push(short.as_str())
+    }
+    let note = match found.group {
+        .Some(group) => group.as_str(),
+        .None => "core",
+    }
+    let label = found.name.as_str()
+    // The name already says it.
+    if label.ends_with(".$note") { note = "" }
+    MenuItem { label, note, aliases, ticked: false, choice: .Go { page: .Of { resource: .Custom { name: found.name.clone() } } } }
+}
+
+/// The everyday types first, then the others the cluster has.
+pub fn palette_menu(discovery: Discovery) -> Menu {
+    let items: Vec<MenuItem> = []
+    items.push(page_item("pods", "Workloads", "po pod", .Of { resource: .Pods }))
+    items.push(page_item("deployments", "Workloads", "deploy deployment", .Of { resource: .Deployments }))
+    items.push(page_item("statefulsets", "Workloads", "sts statefulset", .Of { resource: .StatefulSets }))
+    for known in KNOWN_TYPES {
+        try {
+            items.push(page_item(known.0, known.2, known.1, .Of { resource: Resource.parse(known.0)? }))
+        } catch {
+            std.Malformed { .. } => continue,
+        }
+    }
+    items.push(page_item("namespaces", "Cluster", "ns namespace", .Of { resource: .Namespaces }))
+    items.push(page_item("contexts", "Kubeconfig", "ctx context", .Contexts))
+    let hint = match discovery {
+        .Asked { .. } => "Asking the cluster for its other types…",
+        .Failed { context: _, error } => "No other types: $error",
+        _ => "",
+    }
+    let complete = false
+    if discovery is .Found { context: _, types } {
+        complete = true
+        let listed: Set<str> = Set.new()
+        for item in items {
+            let _ = listed.insert(item.label.clone())
+        }
+        for found in types {
+            if !listed.contains(found.name.as_str()) { items.push(type_item(found)) }
+        }
+    }
+    let menu = menu_of(.Palette, "Go to", move items)
+    menu.hint = hint
+    menu.complete = complete
+    menu
+}
+
+/// The palette with what is known now. What was typed stays, and so does the
+/// choice if the user had moved to one.
+pub fn refreshed_palette(old: Menu, discovery: Discovery) -> Menu {
+    let menu = palette_menu(discovery)
+    menu.query = old.query.clone()
+    if old.cursor == 0 { return menu }
+    if old.choice() is .Some(.Go { page: picked }) {
+        let shown = menu.shown()
+        for i in 0..shown.len() {
+            let page = match shown[i] {
+                .Known { item } => if menu.items[item].choice is .Go { page } { page.clone() } else { continue },
+                .AsTyped { page } => page.clone(),
+            }
+            if page == picked {
+                menu.cursor = i
+                break
+            }
+        }
+    }
+    menu
+}
+
+priv fn narrowing_item(filter: Filter, count: u64, n: Narrowing) -> MenuItem {
+    MenuItem {
+        label: filter_text(filter),
+        note: "$count",
+        aliases: [],
+        ticked: n.filters.contains(filter),
+        choice: .Narrow { filter: filter.clone() },
+    }
+}
+
+/// Offers what occurs in the rows, and what is ticked even if it no longer does.
+pub fn filter_menu(entries: Vec<Entry>, tally: Tally, judged: bool, n: Narrowing) -> Menu {
+    let items: Vec<MenuItem> = []
+    let states = [
+        (Health.Failing, tally.failing),
+        (Health.Starting, tally.starting),
+        (Health.Healthy, tally.healthy),
+        (Health.Finished, tally.finished),
+        (Health.Unknown, tally.unknown),
+    ]
+    for state in states {
+        let filter: Filter = .OfHealth { health: state.0 }
+        if (judged && state.1 > 0) || n.filters.contains(filter) { items.push(narrowing_item(filter, state.1, n)) }
+    }
+    let restarted: u64 = 0
+    let near: u64 = 0
+    let unlimited: u64 = 0
+    let without_app: u64 = 0
+    let counts: Map<str, u64> = Map.new()
+    for entry in entries {
+        if entry.near_limit() { near += 1 }
+        if entry.unlimited { unlimited += 1 }
+        if entry.restarts is .Some(restarts) {
+            if restarts.count > 0 { restarted += 1 }
+        }
+        if entry.app is .Some(app) {
+            let name = app.as_str()
+            let before = counts.lookup(name) ?? 0
+            counts.insert(name, before + 1)
+        } else {
+            without_app += 1
+        }
+    }
+    for filter in n.filters {
+        if filter is .OfApp { app: .Some(app) } {
+            if !counts.contains(app.as_str()) { counts.insert(app.as_str(), 0) }
+        }
+    }
+    if restarted > 0 || n.filters.contains(Filter.Restarted) { items.push(narrowing_item(.Restarted, restarted, n)) }
+    if near > 0 || n.filters.contains(Filter.NearMemoryLimit) { items.push(narrowing_item(.NearMemoryLimit, near, n)) }
+    if unlimited > 0 || n.filters.contains(Filter.NoMemoryLimit) { items.push(narrowing_item(.NoMemoryLimit, unlimited, n)) }
+    let names = counts.keys()
+    names.sort()
+    for name in names {
+        try {
+            items.push(narrowing_item(.OfApp { app: .Some(id.AppName.parse(name)?) }, counts.lookup(name) ?? 0, n))
+        } catch {
+            std.Malformed { .. } => continue,
+        }
+    }
+    let other: Filter = .OfApp { app: .None }
+    if (without_app > 0 && !names.is_empty()) || n.filters.contains(other) { items.push(narrowing_item(other, without_app, n)) }
+    menu_of(.Filters, "Filter", move items)
+}
+
+/// Offers every level the log has, and those that are ticked.
+pub fn level_menu(log: LogView) -> Menu {
+    let items: Vec<MenuItem> = []
+    let names = [
+        (Level.Error, "errors"),
+        (Level.Warning, "warnings"),
+        (Level.Info, "info"),
+        (Level.Debug, "debug"),
+        (Level.Unmarked, "no level"),
+    ]
+    for each in names {
+        let count: u64 = 0
+        for i in 0..log.entries.len() {
+            if log.entries.get(i) is .Some(entry) {
+                if entry.level == each.0 { count += 1 }
+            }
+        }
+        if count == 0 && !log.has_level(each.0) { continue }
+        items.push(MenuItem {
+            label: each.1.clone(),
+            note: "$count",
+            aliases: [],
+            ticked: log.has_level(each.0),
+            choice: .NarrowLog { level: each.0 },
+        })
+    }
+    menu_of(.Levels, "Show only", move items)
+}
+
+/// Starts on the container on screen.
+pub fn container_menu(found: PodContainers, current: Option<id.ContainerName>) -> Menu {
+    let items: Vec<MenuItem> = []
+    let cursor: u64 = 0
+    for each in found.all {
+        let on_screen = current == Option<id.ContainerName>.Some(each.name.clone())
+        if on_screen { cursor = items.len() }
+        items.push(MenuItem {
+            label: each.name.as_str(),
+            note: each.kind.word(),
+            aliases: [],
+            ticked: on_screen,
+            choice: .ReadLog { container: each.name.clone() },
+        })
+    }
+    let menu = menu_of(.Containers, "Container", move items)
+    menu.cursor = cursor
+    menu
+}
+
+/// Starts on the column in use, so that choosing it at once reverses the order.
+pub fn sort_menu(table: Table, columns: Vec<Fitted>, n: Narrowing) -> Menu {
+    let items: Vec<MenuItem> = []
+    let cursor: u64 = 0
+    for fitted in columns {
+        let by = sort_of(table, fitted.column)
+        let current = by == n.sort.by
+        if current { cursor = items.len() }
+        items.push(MenuItem {
+            label: sort_title(by),
+            note: if !current { "" } else if n.sort.reversed { "↓" } else { "↑" },
+            aliases: [],
+            ticked: current,
+            choice: .SortOn { by },
+        })
+    }
+    let menu = menu_of(.Order, "Sort by", move items)
+    menu.cursor = cursor
+    menu
+}
+
+/// Starts on the theme in use.
+pub fn theme_menu(worn: Look) -> Menu {
+    let items: Vec<MenuItem> = []
+    let cursor: u64 = 0
+    for look in Look.all() {
+        if look == worn { cursor = items.len() }
+        items.push(MenuItem {
+            label: look.title(),
+            note: if look == worn { "in use" } else if look.palette().light { "light" } else { "" },
+            aliases: [],
+            ticked: look == worn,
+            choice: .Wear { look },
+        })
+    }
+    let menu = menu_of(.Themes, "Theme", move items)
+    menu.cursor = cursor
+    menu
+}
+
+priv fn action(key: u32, key_name: str, label: str) -> Action {
+    Action { key, key_name: key_name.clone(), label: label.clone() }
+}
+
+/// What can be done with a row, the usual thing first.
+pub fn actions_for(page: Page, on: RowKey) -> Vec<Action> {
+    let actions: Vec<Action> = []
+    if on is .Context { .. } {
+        actions.push(action(terminal.KEY_ENTER, "enter", "Use"))
+        return actions
+    }
+    if on is .Group { .. } {
+        actions.push(action(terminal.KEY_ENTER, "enter", "Fold"))
+        return actions
+    }
+    if page is .Of { resource } {
+        if resource is .Namespaces { actions.push(action(terminal.KEY_ENTER, "enter", "Select")) }
+        if resource.workload() is .Some(_) { actions.push(action(terminal.KEY_ENTER, "enter", "Pods")) }
+        if resource.is_pods() { actions.push(action(terminal.KEY_ENTER, "enter", "Logs")) }
+        if resource.is_pods() { actions.push(action('v', "v", "Vitals")) }
+        actions.push(action('y', "y", "YAML"))
+        actions.push(action('D', "D", "Describe"))
+        if resource.is_pods() { actions.push(action('d', "d", "Delete")) }
+        if resource.workload() is .Some(_) {
+            actions.push(action('r', "r", "Restart"))
+            actions.push(action('s', "s", "Scale"))
+        }
+    }
+    actions
+}
+
+priv fn row_label(on: RowKey) -> str {
+    match on {
+        .Context { name } => name.as_str(),
+        .Object { name } => name.as_str(),
+        .Group { app } => match app {
+            .Some(name) => name.as_str(),
+            .None => "Other",
+        },
+    }
+}
+
+pub fn action_menu(page: Page, on: RowKey) -> Menu {
+    let items: Vec<MenuItem> = []
+    for each in actions_for(page, on) {
+        items.push(MenuItem {
+            label: each.label.clone(),
+            note: each.key_name.clone(),
+            aliases: [],
+            ticked: false,
+            choice: .Act { key: each.key, on: on.clone() },
+        })
+    }
+    menu_of(.Actions, row_label(on), move items)
+}
+
+/// The full name, in the singular or plural, or a short one.
+priv fn is_exact(item: MenuItem, query: str) -> bool {
+    item.label == query || item.label == "${query}s" || item.label == "${query}es" || item.aliases.contains(query)
+}
+
+/// Known types match by a piece of their name, so that a short name flow does
+/// not know is not taken for a longer one that happens to have its letters.
+priv fn type_matches(item: MenuItem, query: str) -> bool {
+    if item.label.contains(query) { return true }
+    if query.len() > 2 && std.text.ascii_lower_str(item.note).contains(query) { return true }
+    for alias in item.aliases {
+        if alias.contains(query) { return true }
+    }
+    false
+}
+
+/// 0 for an exact name, 1 for its beginning, 2 for any other match.
+priv fn closeness_of(item: MenuItem, query: str) -> Option<u64> {
+    if is_exact(item, query) { return .Some(0) }
+    if item.label.starts_with(query) { return .Some(1) }
+    if type_matches(item, query) { .Some(2) } else { .None }
+}
+
+/// The type exactly as typed, for the many that flow has no name for.
+priv fn typed_page(menu: Menu) -> Option<Page> {
+    let query = menu.query.trim()
+    if menu.kind != MenuKind.Palette || query.is_empty() { return .None }
+    for item in menu.items {
+        if is_exact(item, query) { return .None }
+    }
+    match try Resource.parse(query) {
+        .Ok(resource) => .Some(.Of { resource: resource.clone() }),
+        .Err(_) => .None,
+    }
+}
+
+/// One line of a menu.
+pub enum MenuLine {
+    Known { item: u64 }
+    /// The type exactly as typed.
+    AsTyped { page: Page }
+}
+
+/// The lines that match what was typed. In the palette the closest come first.
+/// Until every type is known, one as typed comes before those that only contain
+/// it: `:vs` must not open something else that happens to have those letters.
+pub fn Menu.shown(menu: Menu) -> Vec<MenuLine> {
+    let query = menu.query.trim()
+    let shown: Vec<MenuLine> = []
+    if menu.kind == MenuKind.Palette && !query.is_empty() {
+        let ranks: Vec<Option<u64>> = []
+        for item in menu.items {
+            ranks.push(closeness_of(item, query))
+        }
+        let typed_at: u64 = if menu.complete { 3 } else { 2 }
+        for closeness in 0..4u64 {
+            if closeness == typed_at {
+                if typed_page(menu) is .Some(page) { shown.push(.AsTyped { page: page.clone() }) }
+            }
+            for i in 0..ranks.len() {
+                if ranks[i] == Option<u64>.Some(closeness) { shown.push(.Known { item: i }) }
+            }
+        }
+        return shown
+    }
+    for i in 0..menu.items.len() {
+        if fuzzy.is_subseq(query, menu.items[i].label, .Fold) { shown.push(.Known { item: i }) }
+    }
+    shown
+}
+
+/// What `enter` would do now.
+pub fn Menu.choice(menu: Menu) -> Option<Choice> {
+    let shown = menu.shown()
+    if menu.cursor >= shown.len() { return .None }
+    match shown[menu.cursor] {
+        .Known { item } => .Some(menu.items[item].choice.clone()),
+        .AsTyped { page } => .Some(.Go { page: page.clone() }),
+    }
+}
+
+/// What the item's own key would do, in a menu of actions.
+pub fn Menu.direct(menu: Menu, code: u32) -> Option<Choice> {
+    for item in menu.items {
+        if item.choice is .Act { key, on: _ } {
+            if key == code { return .Some(item.choice.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn Menu.move_down(mut menu: Menu) {
+    if menu.cursor + 1 < menu.shown().len() { menu.cursor += 1 }
+}
+
+pub fn Menu.move_up(mut menu: Menu) {
+    if menu.cursor > 0 { menu.cursor -= 1 }
+}
+
+pub fn Menu.search(mut menu: Menu, text: str) {
+    menu.query = text.clone()
+    menu.cursor = 0
+}

@@ -1,0 +1,251 @@
+/// Draws what one pod uses. The screen is put together as rows first, so that
+/// it can be scrolled on small terminals.
+namespace flow
+
+/// Rows around the vitals: header, space, status and hints.
+const VITALS_CHROME_ROWS: u64 = 4
+
+const GRAPH_WIDTH: u64 = 24
+
+@derive(std.Eq, Copy)
+enum VitalsInk {
+    Title
+    Plain
+    Quiet
+    Good
+    Warning
+    Alarm
+}
+
+/// A piece of text at least `width` cells wide.
+struct VitalsCell {
+    text: str
+    ink: VitalsInk
+    width: u64
+}
+
+struct VitalsRow { cells: Vec<VitalsCell> }
+
+priv fn cell(text: str, ink: VitalsInk, width: u64) -> VitalsCell { VitalsCell { text: flat(text), ink, width } }
+
+priv fn row_of(move cells: Vec<VitalsCell>) -> VitalsRow { VitalsRow { cells } }
+
+priv fn use_ink(percent: Option<u64>, warning: u64, alarm: u64) -> VitalsInk {
+    match percent {
+        .Some(full) => if full >= alarm { .Alarm } else if full >= warning { .Warning } else { .Good },
+        .None => .Plain,
+    }
+}
+
+priv fn shown_amount(amount: Option<u64>, memory: bool) -> str {
+    match amount {
+        .Some(n) => if memory { Memory { bytes: n }.show() } else { Cpu { milli: n }.show() },
+        .None => "–",
+    }
+}
+
+/// `request 100m`, or that there is none, but only once that is known.
+priv fn bound_text(word: str, amount: Option<u64>, memory: bool, known: bool) -> str {
+    if amount is .None && known { return "no $word" }
+    "$word ${shown_amount(amount, memory)}"
+}
+
+priv fn share_text(g: Gauge) -> str {
+    if g.used is .Some(used) {
+        if g.limit is .Some(limit) {
+            if percent_of(used, limit) is .Some(percent) { return "$percent% of limit" }
+        }
+        if g.request is .Some(request) {
+            if percent_of(used, request) is .Some(percent) { return "$percent% of request" }
+        }
+    }
+    ""
+}
+
+priv fn gauge_row(name: str, g: Gauge, graph: str, memory: bool, known: bool) -> VitalsRow {
+    let ink = if memory { use_ink(g.fullest, MEMORY_WARNING, MEMORY_ALARM) } else { use_ink(g.fullest, CPU_WARNING, std.u64.MAX) }
+    row_of([
+        cell(name, .Title, 10),
+        cell(shown_amount(g.used, memory), ink, 8),
+        cell(bound_text("request", g.request, memory, known), .Plain, 16),
+        cell(bound_text("limit", g.limit, memory, known), .Plain, 14),
+        cell(share_text(g), ink, 18),
+        cell(graph, ink, GRAPH_WIDTH),
+    ])
+}
+
+priv fn exit_text(c: ContainerVitals) -> str {
+    match c.last_exit {
+        .Some(exit) => "${exit.words} (${exit.code}) ${exit.at.replace("T", " ").replace("Z", " UTC")}",
+        .None => "–",
+    }
+}
+
+/// Use and limit, with the request between them where there is room for it.
+priv fn use_of_limit(g: Gauge, memory: bool, whole: bool) -> str {
+    let request = if whole { " / ${shown_amount(g.request, memory)}" } else { "" }
+    "${shown_amount(g.used, memory)}$request / ${shown_amount(g.limit, memory)}"
+}
+
+/// Terminals at least this wide show requests for each container too.
+const WIDE_TABLE: u64 = 115
+
+priv fn container_rows(mut rows: Vec<VitalsRow>, vitals: PodVitals, width: u64) {
+    let whole = width >= WIDE_TABLE
+    let cpu_width: u64 = if whole { 25 } else { 15 }
+    let memory_width: u64 = if whole { 28 } else { 17 }
+    let widest: u64 = 11
+    for c in vitals.containers {
+        widest = std.num.max(widest, text_width(flat(c.name)) + 2)
+    }
+    widest = std.num.min(widest, 32)
+    rows.push(row_of([
+        cell("CONTAINER", .Quiet, widest),
+        cell(if whole { "CPU / REQUEST / LIMIT" } else { "CPU / LIMIT" }, .Quiet, cpu_width),
+        cell(if whole { "MEMORY / REQUEST / LIMIT" } else { "MEMORY / LIMIT" }, .Quiet, memory_width),
+        cell("RESTARTS", .Quiet, 10),
+        cell("LAST EXIT", .Quiet, 0),
+    ]))
+    for c in vitals.containers {
+        rows.push(row_of([
+            cell(ui.tokens.fit(flat(c.name), widest - 2, .Middle), .Title, widest),
+            cell(use_of_limit(c.cpu, false, whole), use_ink(c.cpu.fullest, CPU_WARNING, std.u64.MAX), cpu_width),
+            cell(use_of_limit(c.memory, true, whole), use_ink(c.memory.fullest, MEMORY_WARNING, MEMORY_ALARM), memory_width),
+            cell(if c.restarts == 0 { "–" } else { "${c.restarts}" }, if c.restarts == 0 { .Quiet } else { .Warning }, 10),
+            cell(exit_text(c), if c.last_exit is .Some(_) { .Warning } else { .Quiet }, 0),
+        ]))
+    }
+}
+
+/// Only what was asked for: how full a disk is takes access to the node.
+priv fn storage_rows(mut rows: Vec<VitalsRow>, vitals: PodVitals) {
+    let disks: Vec<Gauge> = []
+    for c in vitals.containers {
+        disks.push(c.disk)
+    }
+    let disk = sum_of(disks)
+    rows.push(row_of([
+        cell("Storage", .Title, 10),
+        cell("temporary", .Quiet, 11),
+        cell(bound_text("request", disk.request, true, true), .Plain, 16),
+        cell(bound_text("limit", disk.limit, true, true), .Plain, 14),
+    ]))
+    for claim in vitals.claims {
+        rows.push(row_of([cell("", .Quiet, 10), cell("volume", .Quiet, 11), cell(claim, .Plain, 0)]))
+    }
+    rows.push(row_of([cell("", .Quiet, 10), cell("Live disk and network use need access to node statistics.", .Quiet, 0)]))
+}
+
+priv fn space() -> VitalsRow { row_of([]) }
+
+priv fn entry_named(s: State, name: str) -> Option<u64> {
+    for i in 0..s.entries.len() {
+        if s.entries[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn state_row(entry: Entry) -> VitalsRow {
+    let cells: Vec<VitalsCell> = []
+    if entry.condition is .Some(condition) {
+        let ink: VitalsInk = match condition.health {
+            .Failing => .Alarm,
+            .Starting => .Warning,
+            .Healthy => .Good,
+            _ => .Quiet,
+        }
+        cells.push(cell("${health_symbol(condition.health)} ${condition.words}", ink, 0))
+    }
+    row_of(cells)
+}
+
+priv fn vitals_rows(s: State, width: u64) -> Vec<VitalsRow> {
+    let rows: Vec<VitalsRow> = []
+    let name = match s.vitals_name {
+        .Some(found) => found.as_str(),
+        .None => return rows,
+    }
+    match entry_named(s, name) {
+        .Some(i) => rows.push(state_row(s.entries[i])),
+        .None => if s.loaded { rows.push(row_of([cell("This pod is no longer in the list.", .Warning, 0)])) },
+    }
+    rows.push(space())
+    for problem in [s.metrics.usage_error.clone(), s.metrics.specs_error.clone()] {
+        if !problem.is_empty() { rows.push(row_of([cell("Could not measure: $problem", .Alarm, 0)])) }
+    }
+    let vitals = match s.metrics.of(name) {
+        .Some(found) => found.clone(),
+        .None => {
+            if s.metrics.usage_error.is_empty() && s.metrics.specs_error.is_empty() { rows.push(row_of([cell("Measuring...", .Quiet, 0)])) }
+            return rows
+        }
+    }
+    let cpus: Vec<u64> = []
+    let memories: Vec<u64> = []
+    for sample in vitals.history {
+        cpus.push(sample.cpu)
+        memories.push(sample.memory)
+    }
+    let cpu = vitals.cpu()
+    let memory = vitals.memory()
+    rows.push(gauge_row("CPU", cpu, spark(cpus, cpu.limit ?? 0, GRAPH_WIDTH), false, vitals.specified))
+    rows.push(gauge_row("Memory", memory, spark(memories, memory.limit ?? 0, GRAPH_WIDTH), true, vitals.specified))
+    if vitals.history.is_empty() && s.metrics.usage_error.is_empty() {
+        rows.push(row_of([cell("", .Quiet, 10), cell("Not measured yet.", .Quiet, 0)]))
+    }
+    rows.push(space())
+    container_rows(mut rows, vitals, width)
+    if vitals.specified {
+        rows.push(space())
+        storage_rows(mut rows, vitals)
+    }
+    rows.push(space())
+    rows.push(row_of([cell("Measured every 15 seconds. Graphs start when flow first sees the pod.", .Quiet, 0)]))
+    rows
+}
+
+priv fn ink_color(th: tui.Theme, ink: VitalsInk) -> tui.Color {
+    match ink {
+        .Title => th.title.foreground,
+        .Plain => th.text.foreground,
+        .Quiet => th.quiet.foreground,
+        .Good => th.ok.foreground,
+        .Warning => th.warn.foreground,
+        .Alarm => th.danger.foreground,
+    }
+}
+
+priv fn draw_vitals(s: State, width: u64, height: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let rows = vitals_rows(s, width)
+    v.text(" ")
+    v.col(width: .Fill, height: .Fill, padding: .x(1)) { v =>
+        for i in s.vitals_top..rows.len() {
+            if i >= s.vitals_top + height { break }
+            v.row(width: .Fill, height: .fixed(1)) { v =>
+                if rows[i].cells.is_empty() { v.text(" ") }
+                // What does not fit is left off whole, not squeezed together.
+                let room = std.u64.saturating_sub(width, 2)
+                for c in rows[i].cells {
+                    if room == 0 { break }
+                    let wide = std.num.min(std.num.max(c.width, text_width(c.text)), room)
+                    v.text(ui.tokens.fit(c.text, wide, .Right), tui.TextOptions { foreground: ink_color(th, c.ink), width: .fixed(wide.to_u16()) })
+                    room -= wide
+                }
+            }
+        }
+    }
+}
+
+/// The same in four rows, for the side panel.
+priv fn draw_short_vitals(entry: Entry, vitals: PodVitals, mut v: tui.View<Msg>) -> u64 {
+    let _ = draw_field("cpu", cell_text_of(entry.cpu, false), 1, mut v)
+    let _ = draw_field("", bound_text("request", entry.cpu.request, false, vitals.specified), 1, mut v)
+    let _ = draw_field("memory", cell_text_of(entry.memory, true), 1, mut v)
+    let _ = draw_field("", bound_text("request", entry.memory.request, true, vitals.specified), 1, mut v)
+    4
+}
+
+priv fn cell_text_of(g: Gauge, memory: bool) -> str {
+    gauge_text(g) { amount => shown_amount(.Some(amount), memory) }.trim()
+}

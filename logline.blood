@@ -1,0 +1,371 @@
+/// Reads one line of a log, whatever wrote it: JSON, key=value, Kubernetes'
+/// own format or plain text. What is not understood is left as it came.
+namespace flow
+
+@derive(std.Eq, Copy)
+pub enum Level {
+    Error
+    Warning
+    Info
+    Debug
+    /// The line does not say.
+    Unmarked
+}
+
+pub struct LogField {
+    name: str
+    value: str
+}
+
+/// A line taken apart. Everything that was in it is in one of these.
+pub struct LogReading {
+    /// `HH:MM:SS` as logged, or empty.
+    time: str
+    /// The whole time as logged, with its date and zone.
+    stamp: str
+    level: Level
+    message: str
+    fields: Vec<LogField>
+}
+
+/// Errors stand out in capitals, as well as by colour.
+pub fn level_word(level: Level) -> str {
+    match level {
+        .Error => "ERROR",
+        .Warning => "warn",
+        .Info => "info",
+        .Debug => "debug",
+        .Unmarked => "",
+    }
+}
+
+priv fn lower_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        out.push_byte(lowered(text.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+/// The level a word names, in any case.
+priv fn level_named(word: str) -> Level {
+    if word.len() > 13 { return .Unmarked }
+    match lower_text(word) {
+        "error" => .Error,
+        "err" => .Error,
+        "fatal" => .Error,
+        "critical" => .Error,
+        "crit" => .Error,
+        "panic" => .Error,
+        "severe" => .Error,
+        "alert" => .Error,
+        "emergency" => .Error,
+        "warn" => .Warning,
+        "warning" => .Warning,
+        "info" => .Info,
+        "information" => .Info,
+        "notice" => .Info,
+        "debug" => .Debug,
+        "trace" => .Debug,
+        "verbose" => .Debug,
+        _ => .Unmarked,
+    }
+}
+
+/// Levels as numbers, as bunyan and pino write them.
+priv fn level_numbered(number: u64) -> Level {
+    if number < 10 || number > 60 { return .Unmarked }
+    if number >= 50 { return .Error }
+    if number >= 40 { return .Warning }
+    if number >= 30 { return .Info }
+    .Debug
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Where `HH:MM:SS` starts at or after `from`, looking no further than `to`.
+priv fn clock_at(text: str, from: u64, to: u64) -> Option<u64> {
+    let i = from
+    while i + 8 <= text.len() && i < to {
+        if is_digit(text.byte(i)) && is_digit(text.byte(i + 1)) && text.byte(i + 2) == ':' &&
+            is_digit(text.byte(i + 3)) && is_digit(text.byte(i + 4)) && text.byte(i + 5) == ':' &&
+            is_digit(text.byte(i + 6)) && is_digit(text.byte(i + 7)) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn clock_in(text: str) -> str {
+    match clock_at(text, 0, text.len()) {
+        .Some(at) => text[at..at + 8].clone(),
+        .None => "",
+    }
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Seconds, milliseconds, microseconds or nanoseconds since 1970, in UTC.
+priv fn clock_of_epoch(number: u64) -> str {
+    let seconds = number
+    while seconds > 100_000_000_000 { seconds = seconds / 1000 }
+    if seconds < 100_000_000 { return "" }
+    let day = seconds % 86400
+    "${two_digits(day / 3600)}:${two_digits(day % 3600 / 60)}:${two_digits(day % 60)}"
+}
+
+priv fn is_time_name(name: str) -> bool {
+    name == "ts" || name == "time" || name == "timestamp" || name == "@timestamp" || name == "t" || name == "datetime"
+}
+
+priv fn is_level_name(name: str) -> bool {
+    name == "level" || name == "severity" || name == "lvl" || name == "levelname" || name == "log.level" || name == "loglevel"
+}
+
+priv fn is_message_name(name: str) -> bool { name == "msg" || name == "message" }
+
+/// What went wrong is worth seeing before the rest.
+priv fn is_reason(name: str) -> bool {
+    name == "error" || name == "err" || name == "exception" || name == "reason" || name == "cause"
+}
+
+/// Files a named value where it belongs. A second message or a level that
+/// means nothing here stays visible as a field.
+priv fn place_field(mut r: LogReading, name: str, value: str, clock: str, level: Level) {
+    if is_time_name(name) && r.time.is_empty() && !clock.is_empty() {
+        r.time = clock.clone()
+        r.stamp = value.clone()
+    } else if is_level_name(name) && r.level == Level.Unmarked && level != Level.Unmarked {
+        r.level = level
+    } else if is_message_name(name) && r.message.is_empty() {
+        r.message = value.clone()
+    } else {
+        r.fields.push(LogField { name: name.clone(), value: value.clone() })
+    }
+}
+
+priv fn reasons_first(mut r: LogReading) {
+    let first: Vec<LogField> = []
+    let rest: Vec<LogField> = []
+    for field in r.fields {
+        if is_reason(field.name) { first.push(field.clone()) } else { rest.push(field.clone()) }
+    }
+    for field in rest {
+        first.push(field.clone())
+    }
+    r.fields = move first
+}
+
+priv fn nothing_read() -> LogReading {
+    LogReading { time: "", stamp: "", level: .Unmarked, message: "", fields: [] }
+}
+
+priv fn json_number(value: std.json.Value) -> u64 {
+    if value.as_u64() is .Some(whole) { return whole }
+    if value.as_f64() is .Some(real) {
+        if real > 0.0 && real < 1.0e18 { return real.to_u64() }
+    }
+    0
+}
+
+priv fn read_json(text: str) -> Option<LogReading> {
+    let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    let r = nothing_read()
+    if root is .Object { keys, values } {
+        if keys.len() == 0 { return .None }
+        for i in 0..keys.len() {
+            let shown = match values[i].as_str() {
+                .Some(words) => words.clone(),
+                .None => values[i].encode(),
+            }
+            let is_number = values[i].is_number()
+            let clock = if !is_time_name(keys[i]) { "" } else if is_number { clock_of_epoch(json_number(values[i])) } else { clock_in(shown) }
+            let level: Level = if !is_level_name(keys[i]) { .Unmarked } else if is_number { level_numbered(json_number(values[i])) } else { level_named(shown) }
+            place_field(mut r, keys[i], shown, clock, level)
+        }
+        reasons_first(mut r)
+        return .Some(move r)
+    }
+    .None
+}
+
+/// A level said somewhere in JSON that could not be read, usually as it was
+/// too long to keep whole.
+priv fn level_in_broken_json(text: str) -> Level {
+    for name in ["\"level\":", "\"severity\":"] {
+        if text.contains(name) {
+            let at = text.find(name) catch { std.NotFound => continue }
+            let rest = text[at + name.len()..].clone()
+            let parts = rest.split("\"")
+            if parts.len() > 1 { return level_named(parts[1]) }
+        }
+    }
+    .Unmarked
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    is_digit(b) || (lowered(b) >= 'a' && lowered(b) <= 'z') || b == '_' || b == '.' || b == '-' || b == '@'
+}
+
+/// Reads `name=value` pairs, where a value may be quoted. `None` unless the
+/// whole line is made of them and says a level or a message.
+priv fn read_pairs(text: str) -> Option<LogReading> {
+    let r = nothing_read()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ' ' {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < text.len() && is_name_byte(text.byte(i)) { i += 1 }
+        if i == start || i >= text.len() || text.byte(i) != '=' { return .None }
+        let name = text[start..i].clone()
+        i += 1
+        let value = ""
+        if i < text.len() && text.byte(i) == '"' {
+            i += 1
+            let raw = std.bytes.Bytes.new()
+            while i < text.len() && text.byte(i) != '"' {
+                if text.byte(i) == '\\' && i + 1 < text.len() {
+                    i += 1
+                    let b = text.byte(i)
+                    raw.push_byte(if b == 'n' { '\n' } else if b == 't' { '\t' } else { b })
+                } else {
+                    raw.push_byte(text.byte(i))
+                }
+                i += 1
+            }
+            i += 1
+            value = std.text.from_utf8_lossy(raw.view_of())
+        } else {
+            let from = i
+            while i < text.len() && text.byte(i) != ' ' { i += 1 }
+            value = text[from..i].clone()
+        }
+        let clock = if is_time_name(name) { clock_in(value) } else { "" }
+        let level: Level = if is_level_name(name) { level_named(value) } else { .Unmarked }
+        place_field(mut r, name, value, clock, level)
+    }
+    if r.message.is_empty() && r.level == Level.Unmarked { return .None }
+    reasons_first(mut r)
+    .Some(move r)
+}
+
+/// Kubernetes' own: `E1224 01:05:12.123456       1 controller.go:114] text`.
+priv fn read_klog(text: str) -> Option<LogReading> {
+    if text.len() < 21 { return .None }
+    let level: Level = match text.byte(0) {
+        'E' => .Error,
+        'F' => .Error,
+        'W' => .Warning,
+        'I' => .Info,
+        _ => return .None,
+    }
+    for i in 1..5u64 {
+        if !is_digit(text.byte(i)) { return .None }
+    }
+    if clock_at(text, 6, 7) is .None { return .None }
+    let end = text.find("] ") catch { std.NotFound => return .None }
+    let words = search_words(text[0..end].clone())
+    if words.len() != 4 { return .None }
+    let fields: Vec<LogField> = []
+    fields.push(LogField { name: "at", value: words[3].clone() })
+    .Some(LogReading { time: text[6..14].clone(), stamp: text[1..std.num.min(text.find("  ") catch { std.NotFound => 21 }, end)].clone(), level, message: text[end + 2..].trim(), fields })
+}
+
+/// Takes `[`, `]` and `:` off a word, as in `[error]` and `INFO:`.
+priv fn bare(word: str) -> str {
+    let from: u64 = 0
+    let to = word.len()
+    while from < to && word.byte(from) == '[' { from += 1 }
+    while to > from && (word.byte(to - 1) == ']' || word.byte(to - 1) == ':') { to -= 1 }
+    word[from..to].clone()
+}
+
+priv fn is_capitals(word: str) -> bool {
+    for i in 0..word.len() {
+        if word.byte(i) < 'A' || word.byte(i) > 'Z' { return false }
+    }
+    !word.is_empty()
+}
+
+/// A word that is meant as a level: in capitals, or dressed as `[error]` or
+/// `error:`. A bare `error` in a sentence is only a word.
+priv fn level_of_word(word: str) -> Level {
+    let inner = bare(word)
+    if is_capitals(inner) || inner.len() < word.len() { level_named(inner) } else { .Unmarked }
+}
+
+/// Where the text goes on after a time at its start, such as
+/// `2026-12-24T01:00:20.092Z ` or `[2026-12-24 01:00:20] `.
+priv fn after_time(text: str) -> Option<(str, u64)> {
+    let at = match clock_at(text, 0, 13) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    for i in 0..at {
+        let b = text.byte(i)
+        if !(is_digit(b) || b == '-' || b == '/' || b == 'T' || b == ' ' || b == '[' || b == '.') { return .None }
+    }
+    let end = at + 8
+    while end < text.len() && text.byte(end) != ' ' { end += 1 }
+    .Some((text[at..at + 8].clone(), end))
+}
+
+priv fn read_plain(text: str) -> LogReading {
+    let time = ""
+    let stamp = ""
+    let rest = text.clone()
+    if after_time(text) is .Some(found) {
+        time = found.0.clone()
+        stamp = text[0..found.1].clone()
+        rest = text[found.1..].trim()
+    }
+    let words = search_words(rest[0..rest.floor_char_boundary(std.num.min(rest.len(), 120))].clone())
+    let level: Level = .Unmarked
+    for i in 0..std.num.min(words.len(), 4) {
+        level = level_of_word(words[i])
+        if level == Level.Unmarked { continue }
+        // First, it is only a level and has its own column. `panic:` says more.
+        if i == 0 && rest.starts_with(words[0]) && !words[0].starts_with("panic") { rest = rest[words[0].len()..].trim() }
+        break
+    }
+    if level == Level.Unmarked && (rest.starts_with("Traceback (") || rest.starts_with("Exception in thread")) { level = .Error }
+    LogReading { time, stamp, level, message: rest, fields: [] }
+}
+
+pub fn read_log(text: str) -> LogReading {
+    if text.starts_with("{") {
+        if read_json(text) is .Some(r) { return r.clone() }
+        let r = read_plain(text)
+        r.level = level_in_broken_json(text)
+        return r
+    }
+    if read_klog(text) is .Some(r) { return r.clone() }
+    if text.contains("=") {
+        if read_pairs(text) is .Some(r) { return r.clone() }
+    }
+    read_plain(text)
+}
+
+/// `java.lang.IllegalStateException: ...` or `ValueError`, but not `Error:`.
+priv fn names_exception(text: str) -> bool {
+    let word = bare(text.split(" ")[0])
+    if word == "Error" || word == "Exception" { return false }
+    for i in 0..word.len() {
+        if !is_name_byte(word.byte(i)) && word.byte(i) != '$' { return false }
+    }
+    word.ends_with("Exception") || word.ends_with("Error")
+}
+
+/// Whether a line belongs to the entry before it, whose level is `before`.
+/// kubectl does not say, so this goes by how stack traces look.
+pub fn continues(text: str, before: Level) -> bool {
+    if text.is_empty() || text.byte(0) == ' ' { return true }
+    if text == "}" || text == "]" || text == ")" || text == "}," { return true }
+    if text.starts_with("Caused by:") || text.starts_with("at ") || text.starts_with("... ") { return true }
+    if before != Level.Error { return false }
+    if text.starts_with("Traceback (") || text.starts_with("goroutine ") { return true }
+    if text.ends_with(")") && !text.contains(" ") { return true }
+    names_exception(text)
+}

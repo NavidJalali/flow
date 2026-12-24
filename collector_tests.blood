@@ -1,0 +1,26 @@
+namespace flow
+
+priv fn collected(ns: str) -> str needs { std.sys.Process } fails { std.Malformed } {
+    let out: Vec<str> = []
+    for msg in measure(fake(), demo(ns)?) {
+        match msg {
+            .Specs { place: _, specs } => out.push("${specs.len()} specs"),
+            .Usage { place: _, usage } => out.push("${usage.len()} uses"),
+            .MetricsFailed { place: _, usage, error } => out.push("${if usage { "use" } else { "specs" }} failed: $error"),
+            _ => out.push("unexpected"),
+        }
+    }
+    std.text.join(out, "; ")
+}
+
+test "collects limits and use" {
+    provide { std.sys.Host } {
+        assert collected("shop")? == "3 specs; 4 uses"
+    }
+}
+
+test "says which part could not be read" {
+    provide { std.sys.Host } {
+        assert collected("broken")?.contains("use failed: error: Metrics API not available")
+    }
+}

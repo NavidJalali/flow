@@ -1,0 +1,159 @@
+# flow
+
+A small terminal Kubernetes manager. It drives your own `kubectl`, so your
+kubeconfig and login helpers work unchanged and flow never handles credentials.
+
+## Run
+
+```sh
+blood build flow.main -o ./flow && ./flow
+```
+
+To try it without a cluster, from this folder:
+
+```sh
+FLOW_KUBECTL=testdata/fake-kubectl ./flow
+```
+
+## Finding things
+
+Every list starts with everything shown. You narrow it from there, in any
+combination, and a line above the list always says how.
+
+| Key | Does |
+|---|---|
+| `/` | fuzzy search over every column; all the words must match |
+| `f` | filter by health, app, restarts or memory limit; tick as many as you like |
+| `o` | sort by a column; choose the same one again to reverse |
+| `b` | group pods by app; `enter` on a heading folds it |
+| `esc` | take away the newest of these, then go back |
+
+Each list keeps its search, filters, order and grouping until flow exits.
+
+Health is flow's reading of the status: `✖` failing, `▲` starting, `●` healthy,
+`○` finished, `?` unknown. A running pod that is not fully ready counts as
+starting.
+
+## Keys
+
+Contexts, namespaces and pods are all lists that work the same way.
+
+| Key | Does |
+|---|---|
+| `:` | go to any resource type the cluster has, custom ones too: search by name, short name or API group |
+| `:ns <name>` | switch namespace by name, if you may not list them |
+| `space` | what can be done with the selected item |
+| `enter` | use a context or namespace; open a workload's pods; follow a pod's logs |
+| `v` | a pod's vitals |
+| `y` | view YAML |
+| `D` | describe anything but a context: what `kubectl describe` says, with its events |
+| `d` | delete a pod |
+| `r` / `s` | restart / scale a deployment or stateful set |
+| `t` | themes |
+| `i` | show or hide details, on terminals at least 140 columns wide |
+| `c` `n` `1` `2` `3`, `tab` | contexts, namespaces, pods, deployments, stateful sets |
+| `j` `k` `g` `G` | move |
+| `?` | help |
+| `q`, `ctrl-c` | quit |
+
+Delete, restart and scale always ask first. The list refreshes every two seconds.
+
+The namespace you pick is remembered for each context, in
+`~/.local/state/flow/namespaces` (or under `$XDG_STATE_HOME`). flow starts on
+`kubectl`'s current context.
+
+## Vitals
+
+Pods show the CPU and memory they use against their limits. `v` opens one pod:
+requests, limits, graphs, each container with its restarts and last exit, and
+its storage limits and volume claims.
+
+- Colours go by the container closest to its own limit, since that is the one
+  Kubernetes kills. Memory warns at 75% and alarms at 90%.
+- `–` means not known or not set; it is never a zero.
+- `o` sorts by CPU or memory, the largest first. `f` finds pods near their memory
+  limit, or without one.
+- flow measures every 15 seconds, on its own thread, while pods are on screen.
+  This needs a metrics server in the cluster. Graphs cover the last half hour at
+  most, from when flow first saw the pod.
+- Live disk and network use are not shown: they need access to node statistics.
+
+## Describe
+
+`D` shows what `kubectl describe` says about the selected item. Its events come
+last; `e` jumps to them, and warnings stand out. Long lines are wrapped, so an
+event's message is never cut. It is read once: leave and press `D` again for a
+newer one.
+
+## Themes
+
+`t` opens the themes and shows each one as you move to it; `enter` keeps it and
+`esc` goes back. The choice is remembered in `~/.local/state/flow/theme`.
+
+Blood is flow's own, and the default. The others are Tokyo Night and its Storm, Gruvbox, Cobalt2,
+Palenight, Dracula, Catppuccin, Nord, One Dark, Monokai, Rosé Pine, Kanagawa,
+Everforest and Solarized, with light versions of Gruvbox, Solarized and
+Catppuccin. They need a terminal with at least 256 colours.
+
+## Logs
+
+`enter` on a pod follows the log of its default container. `c` picks another one,
+also init, sidecar and debug containers, and `p` shows how the container's
+previous run ended. In a pod with several containers, the one on screen is always
+named above the log. Each entry is one
+row: its time, level and message, then its other fields. JSON, `key=value`,
+Kubernetes and plain text logs are understood; other lines are shown as they
+came. Stack traces fold into their entry, marked `+3 lines`.
+
+| Key | Does |
+|---|---|
+| `enter` | open an entry: every field, nested JSON laid out, the whole trace |
+| `/` | search the full text, including folded lines; all the words must match |
+| `f` | show only some levels |
+| `p` | the container's previous run, and back; it is over, so it does not follow |
+| `c` | choose a container, if the pod has several; starts with its current run |
+| `w` | wrap long entries, or cut them |
+| `r` | the original text, for copying |
+| `j` `k` `space` `g` | move, which pauses |
+| `G` | follow again; so does moving past the end |
+| `esc` | take away the newest filter, then go back |
+
+Searches and levels stay when changing run or container. The newest 5000 lines are kept, or 32 MB if they are very long. Colour codes are
+removed, and a progress bar shows only its last step. kubectl does not say which
+lines belong together, so folding goes by how stack traces look.
+
+## Layout
+
+| File | Holds |
+|---|---|
+| `id.blood` | checked name types: context, namespace, object, resource |
+| `kube.blood` | kubectl command lines and output parsing |
+| `rows.blood` | reads rows into health, ages, counts and apps |
+| `narrow.blood` | search, filters, order and grouping |
+| `columns.blood` | which columns a list has and how they fit |
+| `menu.blood` | the palette, filter, sort and action menus |
+| `app.blood` | state and key handling, no I/O |
+| `memory.blood` | remembers namespaces and the theme between runs |
+| `view.blood` | drawing: the frame, logs, YAML and dialogs |
+| `view_list.blood` | drawing: the list and its details |
+| `view_menu.blood` | drawing: menus |
+| `view_log.blood` | drawing: logs |
+| `view_vitals.blood` | drawing: a pod's vitals |
+| `theme.blood` | the themes |
+| `worker.blood` | runs kubectl on its own thread |
+| `collector.blood` | measures pods on another thread |
+| `metrics.blood` | what pods use and asked for |
+| `logs.blood` | streams a pod's log on another thread |
+| `containers.blood` | which containers a pod has |
+| `describe.blood` | what kubectl says about one object: wrapping, events, position |
+| `view_describe.blood` | drawing: a description |
+| `logline.blood` | reads a log line, whatever its format |
+| `logview.blood` | the log on screen: folding, search, levels, position |
+| `main.blood` | wiring |
+
+## Develop
+
+```sh
+blood test
+blood check && blood lint
+```

@@ -1,0 +1,48 @@
+namespace flow
+
+priv fn saved_place(context: str, ns: str) -> Place fails { std.Malformed } {
+    Place { context: id.ContextName.parse(context)?, ns: id.Namespace.parse(ns)? }
+}
+
+priv fn recall_text(places: Vec<Place>, context: str) -> str fails { std.Malformed } {
+    match recalled(places, id.ContextName.parse(context)?) {
+        .Some(ns) => ns.as_str(),
+        .None => "nothing",
+    }
+}
+
+test "what is written can be read back, even for context names with spaces" {
+    let places: Vec<Place> = []
+    remember(mut places, saved_place("my prod cluster", "billing")?)
+    remember(mut places, saved_place("admin@kind", "default")?)
+    let read = parse_memory(render_memory(places))
+    assert read.len() == 2
+    assert recall_text(read, "my prod cluster")? == "billing"
+    assert recall_text(read, "admin@kind")? == "default"
+    assert recall_text(read, "other")? == "nothing"
+}
+
+test "damaged lines are skipped" {
+    let read = parse_memory("billing c1\n\njunk\nNot-Valid c2\n-A c3\nshop c4\n")
+    assert read.len() == 2
+}
+
+test "saving updates one context and keeps the others" {
+    provide { std.sys.MemFs } {
+        let path = "state/flow/namespaces"
+        assert load_memory(path).is_empty()
+        save_place(path, saved_place("c1", "billing")?)?
+        save_place(path, saved_place("c2", "shop")?)?
+        save_place(path, saved_place("c1", "payments")?)?
+        let read = load_memory(path)
+        assert read.len() == 2
+        assert recall_text(read, "c1")? == "payments"
+        assert recall_text(read, "c2")? == "shop"
+    }
+}
+
+test "the file lives in the state folder, and nowhere without a home" {
+    assert (memory_path(.Some("/x/state"), .Some("/home/a")) ?? "") == "/x/state/flow/namespaces"
+    assert (memory_path(.None, .Some("/home/a")) ?? "") == "/home/a/.local/state/flow/namespaces"
+    assert memory_path(.None, .None).is_none()
+}

@@ -1,0 +1,123 @@
+/// Finds out which resource types a cluster has, on its own thread: a cluster
+/// with many can take seconds to answer, and nothing should wait for that.
+namespace flow
+
+pub struct ClusterType {
+    /// What to ask kubectl for; includes the group if the plain name is taken.
+    name: id.ResourceName
+    singular: id.ResourceName
+    short_names: Vec<id.ResourceName>
+    /// `None` for Kubernetes' core types.
+    group: Option<id.ApiGroup>
+}
+
+/// How far flow is with learning the types of the open context.
+pub enum Discovery {
+    NotAsked
+    Asked { context: id.ContextName }
+    Failed { context: id.ContextName, error: str }
+    Found { context: id.ContextName, types: Vec<ClusterType> }
+}
+
+pub fn Discovery.is_of(d: Discovery, context: id.ContextName) -> bool {
+    match d {
+        .NotAsked => false,
+        .Asked { context: of } => of == context,
+        .Failed { context: of, error: _ } => of == context,
+        .Found { context: of, types: _ } => of == context,
+    }
+}
+
+priv fn position_of(columns: Vec<str>, title: str) -> u64 fails { std.Malformed } {
+    for i in 0..columns.len() {
+        if columns[i] == title { return i }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn group_of(version: str) -> Option<id.ApiGroup> fails { std.Malformed } {
+    let slash = try { version.find("/")? } catch { NotFound { .. } => return .None }
+    let before: view str = version[0..slash]
+    let group = before.to_owned()
+    .Some(id.ApiGroup.parse(group)?)
+}
+
+priv fn short_names_of(cell: str) -> Vec<id.ResourceName> fails { std.Malformed } {
+    let out: Vec<id.ResourceName> = []
+    for short in cell.split(",") {
+        if !short.trim().is_empty() { out.push(id.ResourceName.parse(short.trim())?) }
+    }
+    out
+}
+
+priv fn read_types(table: Table) -> Vec<ClusterType> fails { std.Malformed } {
+    let name = position_of(table.columns, "NAME")?
+    let short = position_of(table.columns, "SHORTNAMES")?
+    let version = position_of(table.columns, "APIVERSION")?
+    let kind = position_of(table.columns, "KIND")?
+    let uses: Map<str, u64> = Map.new()
+    for row in table.rows {
+        let before = uses.lookup(row.cells[name]) ?? 0
+        uses.insert(row.cells[name].clone(), before + 1)
+    }
+    let out: Vec<ClusterType> = []
+    for row in table.rows {
+        try {
+            let group = group_of(row.cells[version])?
+            let full = row.cells[name].clone()
+            if group is .Some(g) {
+                if (uses.lookup(full) ?? 0) > 1 { full = "$full.${g.as_str()}" }
+            }
+            out.push(ClusterType {
+                name: id.ResourceName.parse(full)?,
+                singular: id.ResourceName.parse(std.text.ascii_lower_str(row.cells[kind]))?,
+                short_names: short_names_of(row.cells[short])?,
+                group,
+            })
+        } catch {
+            // Not a type kubectl could be asked for.
+            std.Malformed { .. } => continue,
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.name.as_str(), b.name.as_str()) }
+    out
+}
+
+/// Reads what `kubectl api-resources` prints, in order of name.
+pub fn parse_types(text: str) -> Vec<ClusterType> {
+    try { read_types(parse_table(text))? } catch { std.Malformed { .. } => [] }
+}
+
+pub fn find_types(kubectl: Kubectl, context: id.ContextName) -> Msg needs { std.sys.Process } {
+    try {
+        // One API group that does not answer makes kubectl fail, after printing
+        // all the others.
+        let output = run_kubectl(kubectl, types_args(context))?
+        let types = parse_types(output.stdout)
+        if types.is_empty() { fail KubectlError { message: failure_text(kubectl, output.stderr) } }
+        Msg.Types { context: context.clone(), types }
+    } catch {
+        KubectlError { message } => .TypesFailed { context: context.clone(), error: message },
+    }
+}
+
+/// Answers until the channel closes. Only the last context asked about matters.
+pub fn discover(
+    kubectl: Kubectl,
+    requests: std.sync.Channel<id.ContextName>,
+    results: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Process, terminal.TermWakeSys } {
+    loop {
+        let last = try { requests.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        loop {
+            match requests.try_recv() {
+                .Ok(next) => last = next.clone(),
+                .Err(_) => break,
+            }
+        }
+        let found = find_types(kubectl, last)
+        if requests.is_closed() { break }
+        deliver(results, waker, move found)
+    }
+}

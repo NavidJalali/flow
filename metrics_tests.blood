@@ -1,0 +1,142 @@
+namespace flow
+
+test "reads every way kubernetes writes cpu" {
+    assert Cpu.parse("10m")?.milli == 10
+    assert Cpu.parse("2")?.milli == 2000
+    assert Cpu.parse("0.5")?.milli == 500
+    assert Cpu.parse("1.25")?.milli == 1250
+    assert Cpu.parse("1500000n")?.milli == 1
+    assert Cpu.parse("250000u")?.milli == 250
+    assert Cpu.parse("0")?.milli == 0
+    assert (try Cpu.parse("")).is_err()
+    assert (try Cpu.parse("fast")).is_err()
+    assert (try Cpu.parse("99999999999999999999")).is_err()
+    assert (try Cpu.parse("9999999999999999999")).is_err()
+}
+
+test "reads every way kubernetes writes memory" {
+    assert Memory.parse("1677Mi")?.bytes == 1758461952
+    assert Memory.parse("1Gi")?.bytes == 1073741824
+    assert Memory.parse("1.5Gi")?.bytes == 1610612736
+    assert Memory.parse("512M")?.bytes == 512000000
+    assert Memory.parse("64Ki")?.bytes == 65536
+    assert Memory.parse("128974848")?.bytes == 128974848
+    assert Memory.parse("1e3")?.bytes == 1000
+    assert Memory.parse("128000m")?.bytes == 128
+    assert (try Memory.parse("lots")).is_err()
+    assert (try Memory.parse("9999999999999Ti")).is_err()
+}
+
+test "amounts are short" {
+    assert Cpu { milli: 210 }.show() == "210m"
+    assert Cpu { milli: 2000 }.show() == "2"
+    assert Cpu { milli: 1250 }.show() == "1.2"
+    assert Memory.parse("490Mi")?.show() == "490Mi"
+    assert Memory.parse("1677Mi")?.show() == "1.6Gi"
+    assert Memory.parse("2Gi")?.show() == "2Gi"
+    assert Memory.parse("12.4Gi")?.show() == "12Gi"
+    assert Memory { bytes: 0 }.show() == "0Mi"
+    assert Memory { bytes: 5000 }.show() == "<1Mi"
+}
+
+priv const TOP: str = "POD     NAME    CPU(cores)   MEMORY(bytes)\napi-1   app     200m         490Mi\napi-1   proxy   10m          20Mi\nweb-1   app     5m           64Mi\n"
+priv const SPECS: str = "P\tapi-1\nC\tapp\t100m\t256Mi\t500m\t512Mi\t\t2Gi\nC\tproxy\t\t\t\t64Mi\t\t\nI\tinit\t\t1\t1Gi\t1\t1Gi\t\t\nI\tmesh\tAlways\t10m\t10Mi\t20m\t20Mi\t\t\nS\tapp\t14\tOOMKilled\t137\t2026-12-24T01:00:18Z\nS\tproxy\t0\t\t\t\nV\t\nV\tdata-api-1\nP\tweb-1\nC\tapp\t\t\t\t\t\t\n"
+
+priv fn loaded() -> Metrics {
+    let m = Metrics.new()
+    m.take_specs(parse_specs(SPECS))
+    m.take_usage(parse_usage(TOP))
+    m
+}
+
+priv fn pod(m: Metrics, name: str) -> PodVitals {
+    match m.of(name) {
+        .Some(found) => found.clone(),
+        .None => PodVitals.new(),
+    }
+}
+
+test "specs and use come together for each container" {
+    let api = pod(loaded(), "api-1")
+    assert api.containers.len() == 3
+    let app = api.containers[0].clone()
+    assert app.name == "app" && app.restarts == 14
+    assert app.cpu.used == Option<u64>.Some(200) && app.cpu.request == Option<u64>.Some(100) && app.cpu.limit == Option<u64>.Some(500)
+    assert app.disk.limit == Option<u64>.Some(2147483648) && app.disk.request is .None
+    if app.last_exit is .Some(exit) { assert exit.code == "137" && exit.words == "out of memory" } else { assert false }
+    assert api.containers[1].last_exit is .None
+    assert api.containers[2].name == "mesh"
+    assert std.text.join(api.claims, ",") == "data-api-1"
+}
+
+test "a pod's limit is only known if every container has one" {
+    let api = pod(loaded(), "api-1")
+    assert api.memory().limit == Option<u64>.Some((512 + 64 + 20) * 1024 * 1024)
+    assert api.cpu().limit is .None
+    assert api.cpu().used == Option<u64>.Some(210)
+    assert api.cpu().request == Option<u64>.Some(110)
+    assert pod(loaded(), "web-1").memory().limit is .None
+}
+
+test "the fullest container decides how close a pod is to its limit" {
+    let api = pod(loaded(), "api-1")
+    assert api.memory().fullest == Option<u64>.Some(95)
+    assert api.cpu().fullest == Option<u64>.Some(40)
+    assert pod(loaded(), "web-1").memory().fullest is .None
+}
+
+test "use without specs, and specs without use, are both shown" {
+    let m = Metrics.new()
+    m.take_usage(parse_usage(TOP))
+    assert pod(m, "web-1").memory().used is .Some(_)
+    let n = Metrics.new()
+    n.take_specs(parse_specs(SPECS))
+    assert pod(n, "api-1").memory().used is .None
+    assert pod(n, "api-1").memory().limit is .Some(_)
+}
+
+test "each measurement adds to the graph, up to a bound, and gone pods are forgotten" {
+    let m = loaded()
+    for _ in 0..300u64 {
+        m.take_usage(parse_usage(TOP))
+    }
+    assert pod(m, "api-1").history.len() == MAX_SAMPLES
+    m.take_specs(parse_specs(SPECS))
+    assert pod(m, "api-1").history.len() == MAX_SAMPLES
+    m.take_specs(parse_specs("P\tapi-1\nC\tapp\t\t\t\t\t\t\n"))
+    m.take_usage(parse_usage("POD     NAME    CPU(cores)   MEMORY(bytes)\napi-1   app     1m           1Mi\n"))
+    assert m.of("web-1") is .None
+}
+
+test "output that makes no sense is no data, not a crash" {
+    for text in ["", "\n\n", "P\n", "C\tx\n", "P\ta\nC\n", "S\tq\t1\n", "P\ta\nS\tq\tx\ty\n", "POD\n", "a b c"] {
+        let m = Metrics.new()
+        m.take_specs(parse_specs(text))
+        m.take_usage(parse_usage(text))
+        assert pod(m, "nothing").containers.is_empty()
+    }
+}
+
+test "graphs go from low to high" {
+    assert spark([0, 50, 100], 100, 8) == "▁▅█"
+    assert spark([5, 5, 5], 0, 2) == "██"
+    assert spark([0, 0], 0, 8) == "▁▁"
+    assert spark([], 100, 8) == ""
+    assert spark([900], 100, 8) == "█"
+}
+
+test "bars fill up with use" {
+    assert bar(0) == "▱▱▱▱▱"
+    assert bar(1) == "▰▱▱▱▱"
+    assert bar(42) == "▰▰▱▱▱"
+    assert bar(96) == "▰▰▰▰▰"
+    assert bar(400) == "▰▰▰▰▰"
+}
+
+test "asks once for use and once for specs" {
+    let place = Place { context: id.ContextName.parse("c1")?, ns: id.Namespace.parse("shop")? }
+    assert std.text.join(usage_args(place), " ") == "--context c1 --request-timeout=15s -n shop top pods --containers"
+    let specs = std.text.join(specs_args(place), " ")
+    assert specs.starts_with("--context c1 --request-timeout=15s -n shop get pods -o jsonpath={range .items[*]}")
+    assert !specs.contains("env") && !specs.contains("secret")
+}

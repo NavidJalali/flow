@@ -1,0 +1,101 @@
+/// Names that reach a kubectl command line. Each type can only be built by its
+/// `parse`, which lives in this namespace, so a value of the type is already
+/// checked and one kind of name cannot be passed where another is expected.
+namespace flow.id
+
+@derive(std.Eq)
+pub struct ContextName { priv value: str }
+
+@derive(std.Eq)
+pub struct Namespace { priv value: str }
+
+@derive(std.Eq)
+pub struct ObjectName { priv value: str }
+
+@derive(std.Eq)
+pub struct ResourceName { priv value: str }
+
+priv fn starts_like_flag(raw: str) -> bool {
+    !raw.is_empty() && raw.byte(0) == '-'
+}
+
+/// Lowercase letters, digits, `-` and `.`, as Kubernetes uses for namespaces and kinds.
+priv fn is_label(raw: str) -> bool {
+    if raw.is_empty() || starts_like_flag(raw) { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let allowed = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.'
+        if !allowed { return false }
+    }
+    true
+}
+
+/// Context names come from the user's kubeconfig and are free-form.
+pub fn ContextName.parse(raw: str) -> ContextName fails { std.Malformed } {
+    if raw.is_empty() || starts_like_flag(raw) { fail std.Malformed { at: 0 } }
+    ContextName { value: raw.clone() }
+}
+
+pub fn Namespace.parse(raw: str) -> Namespace fails { std.Malformed } {
+    if !is_label(raw) { fail std.Malformed { at: 0 } }
+    Namespace { value: raw.clone() }
+}
+
+/// One printable word. `/` is refused because kubectl reads it as `kind/name`.
+pub fn ObjectName.parse(raw: str) -> ObjectName fails { std.Malformed } {
+    if raw.is_empty() || starts_like_flag(raw) { fail std.Malformed { at: 0 } }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= ' ' || b == '/' || b == 127 { fail std.Malformed { at: i } }
+    }
+    ObjectName { value: raw.clone() }
+}
+
+/// A single resource type. `all` is refused because it prints several tables.
+pub fn ResourceName.parse(raw: str) -> ResourceName fails { std.Malformed } {
+    if !is_label(raw) || raw == "all" { fail std.Malformed { at: 0 } }
+    ResourceName { value: raw.clone() }
+}
+
+pub fn ContextName.as_str(n: ContextName) -> str { n.value.clone() }
+pub fn Namespace.as_str(n: Namespace) -> str { n.value.clone() }
+pub fn ObjectName.as_str(n: ObjectName) -> str { n.value.clone() }
+pub fn ResourceName.as_str(n: ResourceName) -> str { n.value.clone() }
+
+/// The API group a resource type belongs to, such as `cert-manager.io`.
+@derive(std.Eq)
+pub struct ApiGroup { priv value: str }
+
+pub fn ApiGroup.parse(raw: str) -> ApiGroup fails { std.Malformed } {
+    if !is_label(raw) { fail std.Malformed { at: 0 } }
+    ApiGroup { value: raw.clone() }
+}
+
+pub fn ApiGroup.as_str(n: ApiGroup) -> str { n.value.clone() }
+
+/// The app a pod belongs to, as told by its labels.
+@derive(std.Eq)
+pub struct AppName { priv value: str }
+
+/// One printable word: label values and object names never hold spaces.
+pub fn AppName.parse(raw: str) -> AppName fails { std.Malformed } {
+    if raw.is_empty() { fail std.Malformed { at: 0 } }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= ' ' || b == 127 { fail std.Malformed { at: i } }
+    }
+    AppName { value: raw.clone() }
+}
+
+pub fn AppName.as_str(n: AppName) -> str { n.value.clone() }
+
+/// A container of a pod.
+@derive(std.Eq)
+pub struct ContainerName { priv value: str }
+
+pub fn ContainerName.parse(raw: str) -> ContainerName fails { std.Malformed } {
+    if !is_label(raw) { fail std.Malformed { at: 0 } }
+    ContainerName { value: raw.clone() }
+}
+
+pub fn ContainerName.as_str(n: ContainerName) -> str { n.value.clone() }

@@ -1,0 +1,624 @@
+namespace flow
+
+priv fn render(mut s: State, mut app: tui.TestApp<Msg>) {
+    let _ = app.draw { mut v => draw(mut s, mut v) }
+}
+
+priv fn screen_app() -> tui.TestApp<Msg> {
+    tui.TestApp.new<Msg>(90, 20)
+}
+
+priv fn place() -> Place fails { std.Malformed } {
+    Place { context: id.ContextName.parse("prod-eu")?, ns: id.Namespace.parse("billing")? }
+}
+
+/// A state listing `text` under the tab that `key` selects.
+priv fn showing(key: u32, text: str) -> State fails { std.Malformed } {
+    let s = State.new()
+    apply(mut s, .Opened { place: place()? })
+    let _ = on_key(mut s, key, 0)
+    if s.listing() is .Some(listing) {
+        apply(mut s, .Rows { listing: listing.clone(), table: parse_table(text) })
+    }
+    s
+}
+
+priv fn yaml_arrives(mut s: State, text: str) fails { std.Malformed } {
+    let target = Target { place: place()?, resource: .Pods }
+    apply(mut s, .Yaml { target, name: id.ObjectName.parse("api-1")?, text: text.clone() })
+}
+
+priv const PODS: str = "NAME    READY   STATUS             RESTARTS   AGE   LABELS\napi-1   2/2     Running            0          3d    app=api,tier=web\napi-2   1/2     CrashLoopBackOff   14         3d    app=api\n"
+
+test "shows where you are, the rows and the keys that apply to pods" {
+    let s = showing('1', PODS)?
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("prod-eu › billing › Pods")
+    assert app.contains("live")
+    assert app.contains("2 pods")
+    assert app.contains("● 1 healthy")
+    assert app.contains("✖ 1 failing")
+    assert app.contains("✖ crash looping")
+    assert app.contains("NAME ↑")
+    assert !app.contains("CrashLoopBackOff")
+    assert !app.contains("LABELS")
+    assert app.contains("enter logs")
+    assert app.contains("space actions")
+    let _ = on_key(mut s, ' ', 0)
+    render(mut s, mut app)
+    assert app.contains("Delete")
+    assert !app.contains("Restart")
+}
+
+test "offers restart and scale on workloads" {
+    let s = showing('2', "NAME   READY\napi    3/3\n")?
+    let _ = on_key(mut s, ' ', 0)
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("Restart")
+    assert app.contains("Scale")
+    assert !app.contains("Delete")
+}
+
+test "a confirmation names the action, object, namespace and context" {
+    let s = showing('1', PODS)?
+    let _ = on_key(mut s, 'd', 0)
+    apply(mut s, .Owner { place: place()?, name: id.ObjectName.parse("api-1")?, owner: .Nobody })
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("Delete pod api-1")
+    assert app.contains("namespace billing")
+    assert app.contains("context prod-eu")
+    assert app.contains("NOT come back")
+    assert app.contains("y confirm")
+}
+
+test "keeps the selected row on screen in a long list" {
+    let text = "NAME     AGE\n"
+    for i in 0..60u64 {
+        text.push("pod-$i   1d\n")
+    }
+    let s = showing('1', text)?
+    let _ = on_key(mut s, 'G', 0)
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("pod-59")
+    assert !app.contains("pod-10 ")
+}
+
+test "shows a manifest from the scroll position" {
+    let s = showing('1', PODS)?
+    let _ = on_key(mut s, 'y', 0)
+    yaml_arrives(mut s, "apiVersion: v1\nkind: Pod\nmetadata:\n")?
+    let _ = on_key(mut s, 'j', 0)
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("pods/api-1")
+    assert app.contains("kind: Pod")
+    assert !app.contains("apiVersion: v1")
+}
+
+test "cluster text cannot send control sequences to the terminal" {
+    let hostile = "x\u{1b}]0;pwned\u{7}y"
+    let s = showing('1', PODS.replace("Running", hostile))?
+    let _ = on_key(mut s, 'y', 0)
+    let app = screen_app()
+    render(mut s, mut app)
+    assert !app.ansi_str().contains("\u{1b}]0;pwned")
+    yaml_arrives(mut s, "key: $hostile\n$hostile\n")?
+    render(mut s, mut app)
+    assert !app.ansi_str().contains("\u{1b}]0;pwned")
+}
+
+test "a failed listing shows what went wrong" {
+    let s = State.new()
+    apply(mut s, .Opened { place: place()? })
+    let target = Target { place: place()?, resource: .Pods }
+    let listing: Listing = .Cluster { target }
+    apply(mut s, .RowsFailed { listing, error: "Unable to connect: tsh session expired" })
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("error")
+    assert app.contains("tsh session expired")
+}
+
+test "the frame has a header, a summary, titles and then rows" {
+    let s = showing('1', PODS)?
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.row(0).contains("flow")
+    assert app.row(1).contains("2 pods")
+    assert app.row(3).contains("HEALTH")
+    assert app.row(4).contains("api-1")
+}
+
+test "help says how to close it" {
+    let s = showing('1', PODS)?
+    let _ = on_key(mut s, '?', 0)
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("any key close")
+    assert !app.contains("apply")
+}
+
+test "namespaces are listed like pods, with the current one marked" {
+    let s = showing('n', "NAME      STATUS   AGE\ndefault   Active   9d\nbilling   Active   9d\n")?
+    let _ = on_key(mut s, 'g', 0)
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("prod-eu › Namespaces")
+    assert app.contains("●  billing")
+    assert !app.contains("●  default")
+    assert app.contains("enter select")
+}
+
+test "a refused namespace listing says how to type one" {
+    let s = State.new()
+    apply(mut s, .Opened { place: place()? })
+    let _ = on_key(mut s, 'n', 0)
+    if s.listing() is .Some(listing) {
+        apply(mut s, .RowsFailed { listing: listing.clone(), error: "namespaces is forbidden" })
+    }
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("forbidden")
+    assert app.contains(":ns <name>")
+}
+
+test "a workload's pods say whose they are and how to go back" {
+    let s = showing('2', "NAME   READY\napi    3/3\n")?
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("enter pods")
+    let _ = on_key(mut s, terminal.KEY_ENTER, 0)
+    render(mut s, mut app)
+    assert app.contains("Deployments › api › Pods")
+    assert app.contains("esc") && app.contains("back")
+}
+
+priv fn logging(count: u64) -> State fails { std.Malformed } {
+    let s = showing('1', PODS)?
+    let _ = on_key(mut s, terminal.KEY_ENTER, 0)
+    let lines: Vec<str> = []
+    for i in 0..count {
+        lines.push("request $i done")
+    }
+    let session = s.log.session
+    apply(mut s, .LogLines { session, lines })
+    s
+}
+
+test "logs show the newest lines while following" {
+    let s = logging(200)?
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("api-1 › Logs")
+    assert app.contains("following")
+    assert app.contains("request 199 done")
+    assert !app.contains("request 10 done")
+}
+
+test "the top of the log can be reached and scrolled from" {
+    let s = logging(200)?
+    let _ = on_key(mut s, 'g', 0)
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("request 0 done")
+    assert app.contains("paused")
+    let _ = on_key(mut s, 'j', 0)
+    for _ in 0..20u64 {
+        let _ = on_key(mut s, 'j', 0)
+    }
+    render(mut s, mut app)
+    assert !app.contains("request 0 done")
+    assert app.contains("request 21 done")
+}
+
+priv fn logged(move lines: Vec<str>) -> State fails { std.Malformed } {
+    let s = logging(0)?
+    let session = s.log.session
+    apply(mut s, .LogLines { session, lines })
+    s
+}
+
+priv const BAD_PAYMENT: str = r#"{"severity":"ERROR","timestamp":"2026-12-24T01:00:18Z","message":"payment failed","order":46,"error":{"code":502},"stack":"a.B: x\n\tat c.D"}"#
+
+test "a log entry is one row: time, level, message, then the rest" {
+    let s = logged(["INFO first", BAD_PAYMENT])?
+    let app = drawn(mut s, 90, 20)
+    assert app.row(3).contains("info") && app.row(3).contains("first")
+    assert app.row(4).contains("01:00:18  ERROR  payment failed  error={\"code\":502} order=46")
+    assert app.row(1).contains("2 entries") && app.row(1).contains("✖ 1 error")
+    assert !app.contains("severity")
+}
+
+test "columns nobody uses are not there" {
+    let s = logged(["listening on :8080"])?
+    let app = drawn(mut s, 90, 20)
+    assert app.row(3).contains("▌ listening")
+}
+
+test "a long entry is cut with a mark, and wraps between words on w" {
+    let long = "start "
+    for _ in 0..30u64 {
+        long.push("word ")
+    }
+    long.push("THE-END")
+    let s = logged([long])?
+    let app = drawn(mut s, 60, 20)
+    assert app.contains("…") && !app.contains("THE-END")
+    let _ = on_key(mut s, 'w', 0)
+    let app = drawn(mut s, 60, 20)
+    assert app.contains("THE-END") && !app.contains("wor\n") && !app.contains("…")
+}
+
+test "folded lines are counted, shown when opened, and shown raw" {
+    let s = logged(["ERROR load failed", "    at a.b(C.java:1)", "", "Caused by: x.Y"])?
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("+2 lines") && !app.contains("C.java")
+    let _ = on_key(mut s, terminal.KEY_ENTER, 0)
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("C.java:1") && app.contains("Caused by: x.Y")
+    let _ = on_key(mut s, terminal.KEY_ESCAPE, 0)
+    let _ = on_key(mut s, 'r', 0)
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("ERROR load failed") && app.contains("    at a.b(C.java:1)") && !app.contains("+2")
+}
+
+test "an opened entry shows its date, every field, and nested values laid out" {
+    let s = logged([BAD_PAYMENT])?
+    let _ = on_key(mut s, terminal.KEY_ENTER, 0)
+    let app = drawn(mut s, 90, 24)
+    assert app.contains("2026-12-24T01:00:18Z")
+    assert app.contains("order") && app.contains("\"code\": 502")
+    assert app.contains("a.B: x") && app.contains("    at c.D")
+}
+
+test "scrolling an opened entry stops at its end" {
+    let s = logged([BAD_PAYMENT])?
+    let _ = on_key(mut s, terminal.KEY_ENTER, 0)
+    let _ = on_key(mut s, 'G', 0)
+    let app = drawn(mut s, 90, 8)
+    assert app.contains("at c.D")
+    let _ = on_key(mut s, 'k', 0)
+    let _ = on_key(mut s, 'j', 0)
+    let _ = on_key(mut s, 'j', 0)
+    let app = drawn(mut s, 90, 8)
+    assert app.contains("at c.D")
+}
+
+test "a narrowed log says so, and how to undo it" {
+    let s = logged(["INFO first", BAD_PAYMENT])?
+    search_for(mut s, "payment")
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("1 of 2 entries") && app.contains("[search: payment]") && app.contains("esc removes last")
+    search_for(mut s, "zzz")
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("Nothing matches")
+}
+
+test "a paused log says how to follow again" {
+    let s = logging(50)?
+    let _ = on_key(mut s, 'k', 0)
+    assert drawn(mut s, 90, 20).contains("paused")
+}
+
+test "text hidden in json cannot send control sequences" {
+    let s = logged([r#"{"msg":"a\u001b]0;pwned\u0007","k\u001b]0;pwned\u0007":"\u001b]0;pwned\u0007","ts":"\u001b]0;pwned\u0007"}"#])?
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("a") && !app.ansi_str().contains("\u{1b}]0;pwned")
+    let _ = on_key(mut s, terminal.KEY_ENTER, 0)
+    let app = drawn(mut s, 90, 20)
+    assert !app.ansi_str().contains("\u{1b}]0;pwned")
+}
+
+test "every way of showing a log survives any size" {
+    let s = logged(["ERROR żółć 日本語日本語 🎉🎉🎉", "    at x", BAD_PAYMENT, "", "x"])?
+    search_for(mut s, "o")
+    let codes: Vec<u32> = ['w', 'r', 'w', 'r', 'g', terminal.KEY_ENTER]
+    for code in codes {
+        let _ = on_key(mut s, code, 0)
+        for size in [(140u16, 30u16), (24u16, 8u16), (10u16, 3u16), (1u16, 1u16)] {
+            let _ = drawn(mut s, size.0, size.1)
+        }
+    }
+}
+
+priv fn drawn(mut s: State, cols: u16, rows: u16) -> tui.TestApp<Msg> {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    render(mut s, mut app)
+    app
+}
+
+priv fn search_for(mut s: State, text: str) {
+    let _ = on_key(mut s, '/', 0)
+    for c in text.chars() {
+        let _ = on_key(mut s, c, 0)
+    }
+    let _ = on_key(mut s, terminal.KEY_ENTER, 0)
+}
+
+test "narrowing is always on show, with how much is left" {
+    let s = showing('1', PODS)?
+    search_for(mut s, "crash")
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("1 of 2 pods")
+    assert app.contains("[search: crash]")
+    assert app.contains("esc removes last")
+    assert app.contains("api-2") && !app.contains("api-1")
+}
+
+test "narrow terminals give up the app before the restarts, never the health" {
+    let long = PODS.replace("NAME    ", "NAME                             ").replace("api-1   ", "api-with-a-rather-long-name-01   ").replace("api-2   ", "api-with-a-rather-long-name-02   ")
+    let s = showing('1', long)?
+    let app = drawn(mut s, 92, 20)
+    assert !app.contains("APP") && app.contains("RESTARTS")
+    let app = drawn(mut s, 54, 20)
+    assert !app.contains("RESTARTS") && app.contains("NAME") && app.contains("HEALTH")
+    let app = drawn(mut s, 100, 20)
+    assert app.contains("APP")
+}
+
+test "wide terminals show the details of the selected item, until i hides them" {
+    let s = showing('1', PODS)?
+    let app = drawn(mut s, 140, 34)
+    assert app.contains("tier=web") && app.contains("Actions")
+    assert !app.contains("Details") && !app.contains("│") && !app.contains("╭")
+    let _ = on_key(mut s, 'i', 0)
+    let app = drawn(mut s, 140, 24)
+    assert !app.contains("tier=web") && !app.contains("Actions")
+}
+
+test "replicas are dots while they can be counted" {
+    let s = showing('2', "NAME   READY   AGE\napi    2/3     1d\nbig    11/12   1d\n")?
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("●●○ 2/3")
+    assert app.contains("▲ 2 of 3 ready")
+    assert app.contains("11/12") && !app.contains("●●●●")
+}
+
+test "an empty list and an empty result say different things" {
+    let s = showing('1', "")?
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("No pods in billing.")
+    let s = showing('1', PODS)?
+    search_for(mut s, "zzz")
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("Nothing matches. esc removes the last filter.")
+}
+
+test "a list not yet there says it is loading" {
+    let s = State.new()
+    apply(mut s, .Opened { place: place()? })
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("Loading pods")
+}
+
+test "a failed refresh keeps the rows and says they are old" {
+    let s = showing('1', PODS)?
+    if s.listing() is .Some(listing) {
+        apply(mut s, .RowsFailed { listing: listing.clone(), error: "connection refused" })
+    }
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("api-1") && app.contains("connection refused")
+}
+
+test "a tiny terminal still shows the selected pod" {
+    let s = showing('1', PODS)?
+    let _ = on_key(mut s, 'j', 0)
+    for size in [(30u16, 8u16), (10u16, 3u16), (1u16, 1u16)] {
+        let app = drawn(mut s, size.0, size.1)
+        if size.0 == 30 { assert app.contains("api-2") }
+    }
+}
+
+test "groups have headings with their failures" {
+    let s = showing('1', PODS)?
+    let _ = on_key(mut s, 'b', 0)
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("▾ api")
+    assert app.contains("[by app]")
+    let _ = on_key(mut s, 'g', 0)
+    let _ = on_key(mut s, terminal.KEY_ENTER, 0)
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("▸ api") && app.contains("2 pods") && !app.contains("api-1")
+}
+
+test "labels, apps and statuses cannot send control sequences either" {
+    let hostile = "x\u{1b}]0;pwned\u{7}y"
+    let s = showing('1', PODS.replace("app=api", "app=$hostile").replace("Running", hostile))?
+    let _ = on_key(mut s, 'b', 0)
+    search_for(mut s, "x")
+    if s.entries[0].app is .Some(app) { s.narrowing.toggle_filter(.OfApp { app: .Some(app.clone()) }) }
+    let app = drawn(mut s, 140, 24)
+    assert !app.ansi_str().contains("\u{1b}]0;pwned")
+}
+
+test "scrolling back up moves the cursor before the list" {
+    let text = "NAME     AGE\n"
+    for i in 10..70u64 {
+        text.push("pod-$i   1d\n")
+    }
+    let s = showing('1', text)?
+    let _ = on_key(mut s, 'G', 0)
+    let _ = drawn(mut s, 90, 20)
+    let _ = on_key(mut s, 'k', 0)
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("pod-69")
+}
+
+test "hints make room instead of running together" {
+    let s = showing('1', PODS)?
+    let app = drawn(mut s, 80, 20)
+    assert app.contains("enter logs  / search  f filter  o sort  space actions  : go to  ? help")
+    let app = drawn(mut s, 40, 20)
+    assert app.contains("enter logs  / search") && app.contains("  ? help")
+}
+
+test "details list the actions" {
+    let s = showing('1', PODS)?
+    let app = drawn(mut s, 140, 24)
+    assert app.contains("Actions") && app.contains("Delete")
+}
+
+test "a long menu keeps its cursor on screen" {
+    let text = "NAME    AGE   LABELS\n"
+    for i in 10..50u64 {
+        text.push("pod-$i  1d    app=app-$i\n")
+    }
+    let s = showing('1', text)?
+    let _ = on_key(mut s, 'f', 0)
+    for _ in 0..39u64 {
+        let _ = on_key(mut s, terminal.KEY_DOWN, 0)
+    }
+    let app = drawn(mut s, 80, 15)
+    assert app.contains("app: app-49")
+    let _ = drawn(mut s, 20, 5)
+}
+
+test "a menu cannot send control sequences" {
+    let s = showing('1', PODS.replace("app=api", "app=x\u{1b}]0;pwned\u{7}y"))?
+    let _ = on_key(mut s, 'f', 0)
+    let app = drawn(mut s, 90, 24)
+    assert app.contains("Filter")
+    assert !app.ansi_str().contains("\u{1b}]0;pwned")
+}
+
+/// Allocations of one cursor move and its frame, once everything is warm.
+priv fn move_cost(pods: u64) -> u64 fails { std.Malformed } {
+    let text = "NAME        READY   STATUS    AGE   LABELS\n"
+    for i in 0..pods {
+        text.push("pod-${i + 10000}   1/1     Running   3d    app=api\n")
+    }
+    let s = showing('1', text)?
+    assert s.entries.len() == pods
+    let app = tui.TestApp.new<Msg>(140, 30)
+    for _ in 0..4u64 {
+        let _ = on_key(mut s, 'j', 0)
+        render(mut s, mut app)
+    }
+    let before = std.perf.heap_allocs()
+    let _ = on_key(mut s, 'j', 0)
+    render(mut s, mut app)
+    std.perf.heap_allocs() - before
+}
+
+test "moving the cursor costs the same in a list of any length" {
+    assert move_cost(100)? == move_cost(5000)?
+}
+
+test "events can be read: shortened in the list and whole in the details" {
+    let s = State.new()
+    apply(mut s, .Opened { place: place()? })
+    let _ = on_key(mut s, ':', 0)
+    for c in "events".chars() { let _ = on_key(mut s, c, 0) }
+    let _ = on_key(mut s, terminal.KEY_ENTER, 0)
+    if s.listing() is .Some(listing) {
+        apply(mut s, .Rows { listing: listing.clone(), table: parse_table(EVENTS) })
+    }
+    let app = drawn(mut s, 90, 20)
+    assert app.contains("MESSAGE") && app.contains("Back-off restarting") && app.contains("…")
+    let app = drawn(mut s, 140, 30)
+    assert app.contains("THE-END") && app.contains("MESSAGE  ")
+}
+
+test "typing a namespace says what enter will do" {
+    let s = showing('1', PODS)?
+    let _ = on_key(mut s, ':', 0)
+    for c in "ns team-a".chars() { let _ = on_key(mut s, c, 0) }
+    let app = drawn(mut s, 90, 20)
+    assert !app.contains("Nothing matches")
+    assert app.contains("switch to namespace team-a")
+}
+
+priv const POD_USE: str = "POD     NAME    CPU(cores)   MEMORY(bytes)\napi-1   app     210m         490Mi\napi-2   app     40m          64Mi\n"
+priv const POD_SPECS: str = "P\tapi-1\nC\tapp\t100m\t256Mi\t500m\t512Mi\t\t2Gi\nS\tapp\t14\tOOMKilled\t137\t2026-12-24T01:00:18Z\nV\tdata-api-1\nP\tapi-2\nC\tapp\t100m\t\t\t\t\t\n"
+
+priv fn measured() -> State fails { std.Malformed } {
+    let s = showing('1', PODS)?
+    apply(mut s, .Specs { place: place()?, specs: parse_specs(POD_SPECS) })
+    apply(mut s, .Usage { place: place()?, usage: parse_usage(POD_USE) })
+    s
+}
+
+test "pods show what they use against their limits" {
+    let s = measured()?
+    let app = drawn(mut s, 130, 20)
+    assert app.contains("CPU") && app.contains("MEMORY")
+    assert app.contains("▰▰▱▱▱ 210m/500m")
+    assert app.contains("▰▰▰▰▰ 490Mi/512Mi")
+    assert app.contains("40m/–") && app.contains("64Mi/–")
+}
+
+test "vitals not known yet are not shown as zero" {
+    let s = showing('1', PODS)?
+    let app = drawn(mut s, 130, 20)
+    assert !app.contains("0m") && !app.contains("0Mi")
+}
+
+test "use outlives everything but the name and health on narrow terminals" {
+    let s = measured()?
+    let app = drawn(mut s, 66, 20)
+    assert app.contains("MEMORY") && !app.contains("APP") && !app.contains("RESTARTS")
+}
+
+test "the vitals screen shows use, requests, limits, containers and storage" {
+    let s = measured()?
+    let _ = on_key(mut s, 'v', 0)
+    assert s.mode == Mode.Vitals
+    let app = drawn(mut s, 110, 30)
+    assert app.contains("api-1 › Vitals")
+    assert app.contains("210m") && app.contains("request 100m") && app.contains("limit 500m") && app.contains("42% of limit")
+    assert app.contains("490Mi") && app.contains("request 256Mi") && app.contains("limit 512Mi") && app.contains("95% of limit")
+    assert app.contains("out of memory (137)") && app.contains("14")
+    assert app.contains("data-api-1") && app.contains("limit 2Gi")
+    let wide = drawn(mut s, 120, 30)
+    assert wide.contains("CPU / REQUEST / LIMIT") && wide.contains("210m / 100m / 500m") && wide.contains("490Mi / 256Mi / 512Mi")
+    let _ = on_key(mut s, terminal.KEY_ESCAPE, 0)
+    assert s.mode == Mode.List
+}
+
+test "a missing limit is said, and not mistaken for one not read yet" {
+    let s = measured()?
+    let _ = on_key(mut s, 'j', 0)
+    let _ = on_key(mut s, 'v', 0)
+    assert drawn(mut s, 110, 30).contains("no limit")
+    let t = showing('1', PODS)?
+    let _ = on_key(mut t, 'v', 0)
+    let app = drawn(mut t, 110, 30)
+    assert !app.contains("no limit") && app.contains("Measuring")
+}
+
+test "failing to measure says why" {
+    let s = showing('1', PODS)?
+    apply(mut s, .MetricsFailed { place: place()?, usage: true, error: "error: Metrics API not available" })
+    let _ = on_key(mut s, 'v', 0)
+    assert drawn(mut s, 110, 30).contains("Metrics API not available")
+}
+
+test "the vitals of a pod that is gone say so" {
+    let s = measured()?
+    let _ = on_key(mut s, 'v', 0)
+    if s.listing() is .Some(listing) {
+        apply(mut s, .Rows { listing: listing.clone(), table: parse_table("NAME    READY   STATUS    RESTARTS   AGE   LABELS\napi-2   1/1     Running   0          3d    app=api\n") })
+    }
+    assert drawn(mut s, 110, 30).contains("no longer in the list")
+}
+
+test "the side panel has the vitals of the selected pod" {
+    let s = measured()?
+    let app = drawn(mut s, 150, 40)
+    assert app.contains("Vitals") && app.contains("request 100m") && app.contains("request 256Mi")
+}
+
+test "vitals fit any size and pass no control sequences on" {
+    let hostile = "x\u{1b}]0;pwned\u{7}y"
+    let s = showing('1', PODS)?
+    apply(mut s, .Specs { place: place()?, specs: parse_specs("P\tapi-1\nC\t$hostile\t1\t1Gi\t1\t1Gi\t\t\nS\t$hostile\t3\t$hostile\t$hostile\t$hostile\nV\t$hostile\n") })
+    apply(mut s, .MetricsFailed { place: place()?, usage: true, error: hostile })
+    let _ = on_key(mut s, 'v', 0)
+    for size in [(150u16, 40u16), (60u16, 12u16), (24u16, 8u16), (3u16, 3u16), (1u16, 1u16)] {
+        assert !drawn(mut s, size.0, size.1).ansi_str().contains("\u{1b}]0;pwned")
+    }
+}

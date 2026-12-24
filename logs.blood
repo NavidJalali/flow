@@ -1,0 +1,227 @@
+/// Reading a pod's log: turning the byte stream into lines, and the thread
+/// that reads it. Lines are bounded by MAX_LINE_BYTES here, and the log by `LogView`.
+namespace flow
+
+pub const MAX_LOG_LINES: u64 = 5000
+/// Room for a JSON entry with a stack trace inside.
+const MAX_LINE_BYTES: u64 = 32_000
+/// The most often new lines are sent to the screen, however fast they arrive.
+const FRAME_MS: u64 = 50
+/// How long kubectl may take to exit after its last word.
+const EXIT_NS: u64 = 1_000_000_000
+
+/// Which run of a container a log is of.
+@derive(std.Eq, Copy)
+pub enum Run {
+    /// Followed as it goes on.
+    Current
+    /// The one before the last restart. It is over, so it is read once.
+    Previous
+}
+
+/// Exactly what a log is of.
+pub struct LogSource {
+    place: Place
+    name: id.ObjectName
+    /// `None` for the one kubectl picks.
+    container: Option<id.ContainerName>
+    run: Run
+}
+
+pub enum LogRequest {
+    Read { session: u64, source: LogSource }
+    Stop
+}
+
+pub struct LineSplitter {
+    partial: std.bytes.Bytes
+    cut: bool
+}
+
+pub fn LineSplitter.new() -> LineSplitter {
+    LineSplitter { partial: std.bytes.Bytes.new(), cut: false }
+}
+
+/// Adds part of a line, keeping no more than MAX_LINE_BYTES of it.
+priv fn extend(mut splitter: LineSplitter, piece: [u8]) {
+    let room = std.u64.saturating_sub(MAX_LINE_BYTES, splitter.partial.len())
+    if piece.len() > room {
+        splitter.partial.push_bytes(piece[0..room])
+        splitter.cut = true
+    } else {
+        splitter.partial.push_bytes(piece)
+    }
+}
+
+/// Finishes the line being built. Colour codes and other control sequences are
+/// removed here, once, not every time the line is drawn.
+priv fn emit(mut splitter: LineSplitter, mut out: Vec<str>) {
+    let text = std.text.from_utf8_lossy(splitter.partial.view_of())
+    if text.ends_with("\r") { text = text[0..text.len() - 1].clone() }
+    // A progress bar goes back to the start of its line each time.
+    if text.contains("\r") {
+        let steps = text.split("\r")
+        text = steps[steps.len() - 1].clone()
+    }
+    if text.contains("\t") { text = text.replace("\t", "    ") }
+    if terminal.has_term_hazard(text) { text = terminal.sanitize(text) }
+    if splitter.cut { text.push(" [cut]") }
+    out.push(move text)
+    splitter.partial.clear()
+    splitter.cut = false
+}
+
+/// Appends every line completed by `chunk` to `out`.
+pub fn LineSplitter.push(mut splitter: LineSplitter, chunk: [u8], mut out: Vec<str>) {
+    let from: u64 = 0
+    for i in 0..chunk.len() {
+        if chunk[i] == '\n' {
+            extend(mut splitter, chunk[from..i])
+            emit(mut splitter, mut out)
+            from = i + 1
+        }
+    }
+    extend(mut splitter, chunk[from..chunk.len()])
+}
+
+/// Appends a last line that had no newline.
+pub fn LineSplitter.finish(mut splitter: LineSplitter, mut out: Vec<str>) {
+    if !splitter.partial.is_empty() { emit(mut splitter, mut out) }
+}
+
+/// No `--request-timeout`: it would cut a followed log off mid-stream.
+pub fn log_args(source: LogSource) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("--context")
+    args.push(source.place.context.as_str())
+    args.push("-n")
+    args.push(source.place.ns.as_str())
+    args.push("logs")
+    args.push(source.name.as_str())
+    if source.container is .Some(container) { args.push("--container=${container.as_str()}") }
+    args.push(if source.run == Run.Previous { "--previous" } else { "--follow" })
+    args.push("--tail=1000")
+    args
+}
+
+/// Only the newest lines can ever be shown, so older ones are not sent.
+priv fn newest(move batch: Vec<str>) -> Vec<str> {
+    if batch.len() <= MAX_LOG_LINES { return batch }
+    let kept: Vec<str> = []
+    for i in batch.len() - MAX_LOG_LINES..batch.len() {
+        kept.push(batch[i].clone())
+    }
+    kept
+}
+
+/// Whether kubectl failed because the container has not run before.
+priv fn is_no_run(lines: Vec<str>) -> bool {
+    if lines.is_empty() { return false }
+    let last = lines[lines.len() - 1].trim()
+    last.contains("previous terminated container") && last.ends_with("not found")
+}
+
+/// Reads one log until another command arrives, which is returned, or the log
+/// ends. kubectl is always killed before this returns.
+pub fn stream(
+    kubectl: Kubectl,
+    session: u64,
+    source: LogSource,
+    commands: std.sync.Channel<LogRequest>,
+    results: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) -> Option<LogRequest> needs { std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+    let command = std.sys.command(kubectl.program)
+    command.args = log_args(source)
+    // Its own messages are read along with the log. It stays in this process
+    // group, so that closing the terminal ends it too.
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { .. } => {
+            let lines: Vec<str> = []
+            lines.push("cannot run ${kubectl.program}")
+            deliver(results, waker, .LogLines { session, lines })
+            deliver(results, waker, .LogEnded { session })
+            return .None
+        }
+    }
+    let splitter = LineSplitter.new()
+    let chunk = std.bytes.Bytes.new()
+    let batch: Vec<str> = []
+    let sent_at = std.time.Timer.start()
+    let next: Option<LogRequest> = .None
+    loop {
+        match commands.try_recv() {
+            .Ok(waiting) => {
+                next = .Some(waiting.clone())
+                break
+            }
+            .Err(.Closed) => break,
+            .Err(.Empty) => {}
+        }
+        chunk.clear()
+        let ended = false
+        try {
+            if child.read_stdout_within(mut chunk, FRAME_MS * 1_000_000)? == 0 { ended = true }
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                if !(kind is .TimedOut) { ended = true }
+            }
+        }
+        splitter.push(chunk.view_of(), mut batch)
+        if ended { splitter.finish(mut batch) }
+        // Kept until the end, which is near and tells whether these are a log at
+        // all. `--tail` bounds them.
+        if source.run == Run.Previous {
+            if !ended { continue }
+            let exit = child.wait_within(EXIT_NS) catch { std.sys.IoError { .. } => .None }
+            if !(exit is .Some(.Code(0))) && is_no_run(batch) {
+                batch.clear()
+                deliver(results, waker, .NoPreviousRun { session })
+            }
+        }
+        if batch.len() > 2 * MAX_LOG_LINES { batch = newest(move batch) }
+        if !batch.is_empty() && (ended || sent_at.elapsed_ms() >= FRAME_MS) {
+            deliver(results, waker, .LogLines { session, lines: newest(move batch) })
+            batch = []
+            sent_at = std.time.Timer.start()
+        }
+        if ended {
+            deliver(results, waker, .LogEnded { session })
+            break
+        }
+    }
+    child.abort()
+    next
+}
+
+/// Serves log requests until the channel closes.
+pub fn follow_logs(
+    kubectl: Kubectl,
+    commands: std.sync.Channel<LogRequest>,
+    results: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+    let next: Option<LogRequest> = .None
+    loop {
+        let command: LogRequest = match next {
+            .Some(waiting) => waiting.clone(),
+            .None => match commands.recv_timeout(3_600_000_000_000) {
+                .Ok(received) => received.clone(),
+                .Err(.Timeout) => continue,
+                .Err(.Closed) => break,
+            },
+        }
+        next = match command {
+            .Stop => .None,
+            .Read { session, source } =>
+                stream(kubectl, session, source, commands, results, waker),
+        }
+    }
+}

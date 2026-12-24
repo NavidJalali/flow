@@ -1,0 +1,479 @@
+/// Draws a log: one row for each entry, or one entry whole. Only what is on
+/// screen is taken apart, so a long log costs no more than a short one.
+namespace flow
+
+/// Rows around the log: header, summary, narrowing, status and hints.
+const LOG_CHROME_ROWS: u64 = 5
+
+const TIME_WIDTH: u64 = 8
+const LEVEL_WIDTH: u64 = 5
+/// Room beside the container's name for how many entries there are.
+const COUNT_WIDTH: u64 = 18
+
+/// What a piece of text is, which decides its colour.
+@derive(std.Eq, Copy)
+enum Tint {
+    Plain
+    Bad
+    Quiet
+    Faint
+}
+
+/// Text with a tint for each of its bytes.
+struct Painted {
+    text: str
+    tints: Vec<Tint>
+}
+
+/// Part of a text, from one byte to another.
+@derive(Copy)
+struct Span {
+    from: u64
+    to: u64
+}
+
+priv fn paint(mut p: Painted, text: str, tint: Tint) {
+    p.text.push(text)
+    for _ in 0..text.len() {
+        p.tints.push(tint)
+    }
+}
+
+/// On one row, whatever the text holds.
+priv fn flat(text: str) -> str { clean(text.replace("\n", " ").replace("\t", " ")) }
+
+/// The message and the fields after it. Stops at `enough` bytes, as nobody
+/// sees the rest of a long entry until it is opened or wrapped.
+priv fn paint_entry(r: LogReading, enough: u64) -> Painted {
+    let p = Painted { text: "", tints: [] }
+    paint(mut p, flat(r.message), if r.level == Level.Error { .Bad } else { .Plain })
+    for field in r.fields {
+        if p.text.len() >= enough { break }
+        if !p.text.is_empty() { paint(mut p, if p.tints[p.tints.len() - 1] == Tint.Quiet { " " } else { "  " }, .Faint) }
+        paint(mut p, "${flat(field.name)}=", .Faint)
+        paint(mut p, flat(field.value), .Quiet)
+    }
+    p
+}
+
+priv fn utf8_len(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+priv fn char_cells(c: u32) -> u64 {
+    if c < 128 { return 1 }
+    let text = ""
+    std.text.push_scalar(mut text, c)
+    text_width(text)
+}
+
+/// Cuts text into at most `most` rows of `across` cells: between words if
+/// asked and possible, and else wherever a row is full.
+priv fn rows_of(text: str, across: u64, by_word: bool, most: u64) -> Vec<Span> {
+    let rows: Vec<Span> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    let used: u64 = 0
+    // Just after the last space on this row, and the cells used up to there.
+    let space: u64 = 0
+    let space_used: u64 = 0
+    for c in text.chars() {
+        let cells = char_cells(c)
+        if used + cells > across && at > from {
+            if rows.len() + 1 >= most {
+                rows.push(Span { from, to: at })
+                return rows
+            }
+            if by_word && space > from {
+                rows.push(Span { from, to: space })
+                from = space
+                used -= space_used
+            } else {
+                rows.push(Span { from, to: at })
+                from = at
+                used = 0
+            }
+        }
+        used += cells
+        at += utf8_len(c)
+        if c == ' ' {
+            space = at
+            space_used = used
+        }
+    }
+    rows.push(Span { from, to: text.len() })
+    rows
+}
+
+/// Which bytes the searched words cover.
+priv fn found_bytes(text: str, words: Vec<str>) -> Vec<bool> {
+    let marks: Vec<bool> = []
+    if words.is_empty() { return marks }
+    marks = Vec.filled(text.len(), false)
+    for word in words {
+        let i: u64 = 0
+        while i + word.len() <= text.len() {
+            let same: u64 = 0
+            while same < word.len() && lowered(text.byte(i + same)) == lowered(word.byte(same)) { same += 1 }
+            if same < word.len() {
+                i += 1
+                continue
+            }
+            for k in i..i + same {
+                marks[k] = true
+            }
+            i += same
+        }
+    }
+    marks
+}
+
+priv fn tint_color(th: tui.Theme, tint: Tint) -> tui.Color {
+    match tint {
+        .Plain => th.title.foreground,
+        .Bad => th.danger.foreground,
+        .Quiet => th.quiet.foreground,
+        .Faint => th.faint.foreground,
+    }
+}
+
+/// One row of painted text, with what was searched for standing out.
+priv fn draw_span(p: Painted, marks: Vec<bool>, span: Span, cut: bool, background: tui.Color, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.rich(height: .fixed(1), background: background) { v =>
+        let start = span.from
+        for i in span.from + 1..span.to + 1 {
+            if i > span.to || start >= span.to { break }
+            let marked = !marks.is_empty() && marks[start]
+            if i < span.to && p.tints[i] == p.tints[start] && (marks.is_empty() || marks[i] == marked) { continue }
+            v.span(p.text[start..i].clone(), tui.Style {
+                foreground: if marked { th.accent.foreground } else { tint_color(th, p.tints[start]) },
+                background,
+                bold: marked,
+                underline: marked,
+            })
+            start = i
+        }
+        if cut { v.span("…", tui.Style { foreground: th.quiet.foreground, background }) }
+    }
+}
+
+/// How the log is laid out: a column that no entry uses is left out.
+@derive(Copy)
+struct LogShape {
+    timed: bool
+    leveled: bool
+    /// Where the message starts, and the cells it has.
+    indent: u64
+    across: u64
+}
+
+priv fn shape_of(log: LogView, width: u64) -> LogShape {
+    let timed = log.timed > 0
+    let leveled = log.leveled > 0
+    let indent = 2 + (if timed { TIME_WIDTH + 2 } else { 0u64 }) + (if leveled { LEVEL_WIDTH + 2 } else { 0u64 })
+    LogShape { timed, leveled, indent, across: std.num.max(std.u64.saturating_sub(width, indent + 1), 1) }
+}
+
+priv fn source_lines(entry: LogEntry) -> Vec<str> {
+    let lines: Vec<str> = []
+    lines.push(clean(entry.text))
+    for line in entry.more {
+        lines.push(clean(line))
+    }
+    lines
+}
+
+priv fn height_of(log: LogView, entry: LogEntry, width: u64, most: u64) -> u64 {
+    if log.raw {
+        let total: u64 = 0
+        for line in source_lines(entry) {
+            if total >= most { break }
+            total += rows_of(line, width, false, most).len()
+        }
+        return std.num.min(total, most)
+    }
+    if !log.wrap { return 1 }
+    let across = shape_of(log, width).across
+    rows_of(paint_entry(read_log(entry.text), across * most).text, across, true, most).len()
+}
+
+/// The first entry to show for the one at `last` to be the lowest on screen.
+priv fn top_above(log: LogView, last: u64, width: u64, height: u64) -> u64 {
+    if !log.wrap && !log.raw { return std.u64.saturating_sub(last + 1, height) }
+    let top = last
+    let used: u64 = 0
+    loop {
+        if log.entry_at(top) is .Some(entry) { used += height_of(log, entry, width, height) }
+        if used > height { return std.num.min(top + 1, last) }
+        if top == 0 || used == height { return top }
+        top -= 1
+    }
+}
+
+/// Scrolls only as far as the cursor needs, and keeps the newest in view while
+/// following.
+priv fn settle_log(mut log: LogView, width: u64, height: u64) {
+    if log.opened.is_some() { log.opened_top = std.num.min(log.opened_top, last_opened_top(log, width, height)) }
+    if log.shown.is_empty() {
+        log.top = 0
+        return
+    }
+    let across = std.num.max(width, 1)
+    let lowest = top_above(log, log.shown.len() - 1, across, height)
+    if log.following {
+        log.top = lowest
+        return
+    }
+    let top = std.num.min(log.top, log.cursor)
+    top = std.num.max(top, top_above(log, log.cursor, across, height))
+    log.top = std.num.min(top, lowest)
+}
+
+priv fn level_pen(th: tui.Theme, level: Level) -> tui.InkPen {
+    match level {
+        .Error => th.danger,
+        .Warning => th.warn,
+        .Info => th.ok,
+        .Debug => th.faint,
+        .Unmarked => th.quiet,
+    }
+}
+
+priv fn folded_note(entry: LogEntry) -> str {
+    let count: u64 = 0
+    for line in entry.more {
+        if !line.trim().is_empty() { count += 1 }
+    }
+    if count == 0 { "" } else if count == 1 { "+1 line" } else { "+$count lines" }
+}
+
+/// Draws one entry on up to `room` rows, and answers how many it took.
+priv fn draw_entry(log: LogView, entry: LogEntry, words: Vec<str>, selected: bool, shape: LogShape, room: u64, mut v: tui.View<Msg>) -> u64 {
+    let th = v.theme()
+    let background = if selected { th.selected } else { tui.Color {} }
+    let r = read_log(entry.text)
+    let note = folded_note(entry)
+    let across = if note.is_empty() { shape.across } else { std.num.max(std.u64.saturating_sub(shape.across, text_width(note) + 2), 1) }
+    let most = if log.wrap { room } else { 1u64 }
+    // Four bytes are the most that one cell of ordinary text can take.
+    let p = paint_entry(r, (across + 1) * most * 4)
+    let rows = rows_of(p.text, if log.wrap { across } else { std.num.max(across - 1, 1) }, log.wrap, most)
+    let marks = found_bytes(p.text, words)
+    for i in 0..rows.len() {
+        v.row(width: .Fill, height: .fixed(1), background: background) { v =>
+            v.text(if selected { "▌ " } else { "  " }, tui.TextOptions { foreground: th.accent.foreground, background, width: .fixed(2) })
+            if i > 0 {
+                if shape.indent > 2 { v.text(" ", background: background, width: .fixed((shape.indent - 2).to_u16())) }
+            } else {
+                if shape.timed { v.text(r.time, tui.TextOptions { foreground: th.quiet.foreground, background, width: .fixed((TIME_WIDTH + 2).to_u16()) }) }
+                if shape.leveled {
+                    v.text(level_word(r.level), tui.TextOptions {
+                        foreground: level_pen(th, r.level).foreground,
+                        background,
+                        bold: r.level == Level.Error,
+                        width: .fixed((LEVEL_WIDTH + 2).to_u16()),
+                    })
+                }
+            }
+            draw_span(p, marks, rows[i], i + 1 == rows.len() && rows[i].to < p.text.len(), background, mut v)
+            if i == 0 && !note.is_empty() {
+                v.spacer(.Fill, .fixed(1))
+                v.text("$note ", tui.TextOptions { foreground: th.warn.foreground, background })
+            }
+        }
+    }
+    rows.len()
+}
+
+/// The text as it was logged, from edge to edge so that it can be copied.
+priv fn draw_raw(entry: LogEntry, words: Vec<str>, selected: bool, width: u64, room: u64, mut v: tui.View<Msg>) -> u64 {
+    let background = if selected { v.theme().selected } else { tui.Color {} }
+    let drawn: u64 = 0
+    for line in source_lines(entry) {
+        if drawn >= room { break }
+        let p = Painted { text: "", tints: [] }
+        paint(mut p, line, .Plain)
+        let marks = found_bytes(line, words)
+        for span in rows_of(line, width, false, room - drawn) {
+            v.row(width: .Fill, height: .fixed(1), background: background) { v => draw_span(p, marks, span, false, background, mut v) }
+            drawn += 1
+        }
+    }
+    drawn
+}
+
+/// Which container the log is of, if there could be a doubt.
+priv fn container_words(log: LogView, width: u64) -> str {
+    match log.roster {
+        .Asked => "",
+        .Failed { .. } => if log.container is .None { "container not known" } else { "" },
+        .Known { found } => {
+            if found.all.len() < 2 { return "" }
+            let name = match log.container {
+                .Some(container) => container.as_str(),
+                .None => return "",
+            }
+            // Where it gets tight, the name matters more than the word.
+            let word = if width < 40 { "" } else { "container " }
+            let room = std.u64.saturating_sub(width, word.len() + COUNT_WIDTH)
+            "$word${ui.tokens.fit(clean(name), std.num.max(room, 8), .Middle)}"
+        }
+    }
+}
+
+priv fn draw_log_summary(log: LogView, width: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row(width: .Fill, height: .fixed(1), gap: 3, padding: .x(1)) { v =>
+        let container = container_words(log, width)
+        if !container.is_empty() { v.text(container, strong(th.link)) }
+        let total = log.entries.len()
+        if total == 0 { return }
+        let count = if log.steps.is_empty() { "$total" } else { "${log.shown.len()} of $total" }
+        v.text("$count ${if total == 1 { "entry" } else { "entries" }}", strong(th.title))
+        if log.errors > 0 { v.text("✖ ${log.errors} ${if log.errors == 1 { "error" } else { "errors" }}", pen(th.danger)) }
+        if log.warnings > 0 { v.text("▲ ${log.warnings} ${if log.warnings == 1 { "warning" } else { "warnings" }}", pen(th.warn)) }
+    }
+}
+
+priv fn log_chips(log: LogView) -> Vec<str> {
+    let chips: Vec<str> = []
+    for step in log.steps {
+        chips.push(match step {
+            .Search => "search: ${log.search}",
+            .OfLevel { level } => if level == Level.Unmarked { "no level" } else { "level: ${lower_text(level_word(level))}" },
+        })
+    }
+    chips
+}
+
+/// A row of an opened entry: a name, if it has one, and part of its value.
+struct EntryRow {
+    name: str
+    text: str
+    tint: Tint
+}
+
+/// Adds a value over as many rows as it needs, with the name on the first.
+priv fn push_value(mut rows: Vec<EntryRow>, name: str, value: str, tint: Tint, across: u64) {
+    let label = flat(name)
+    for raw in value.split("\n") {
+        let line = clean(raw.replace("\t", "    ").replace("\r", ""))
+        for span in rows_of(line, across, true, std.u64.MAX) {
+            rows.push(EntryRow { name: label, text: line[span.from..span.to].clone(), tint })
+            label = ""
+        }
+    }
+}
+
+priv fn laid_out(value: str) -> str {
+    if !value.starts_with("{") && !value.starts_with("[") { return value.clone() }
+    std.json.format_pretty(value) catch { std.json.Bad { .. } => value.clone() }
+}
+
+const MAX_NAME_WIDTH: u64 = 24
+
+priv fn name_width(r: LogReading) -> u64 {
+    let widest: u64 = 5
+    for field in r.fields {
+        widest = std.num.max(widest, text_width(flat(field.name)))
+    }
+    std.num.min(widest, MAX_NAME_WIDTH) + 2
+}
+
+priv fn rows_of_entry(entry: LogEntry, r: LogReading, width: u64) -> Vec<EntryRow> {
+    let rows: Vec<EntryRow> = []
+    let across = std.num.max(std.u64.saturating_sub(width, name_width(r)), 8)
+    let whole = std.num.max(width, 1)
+    push_value(mut rows, "", r.message, if r.level == Level.Error { .Bad } else { .Plain }, whole)
+    rows.push(EntryRow { name: "", text: "", tint: .Plain })
+    if !r.stamp.is_empty() { push_value(mut rows, "time", r.stamp, .Plain, across) }
+    if r.level != Level.Unmarked { push_value(mut rows, "level", level_word(r.level), .Plain, across) }
+    for field in r.fields {
+        push_value(mut rows, if field.name.is_empty() { "?" } else { field.name }, laid_out(field.value), .Plain, across)
+    }
+    if !entry.more.is_empty() {
+        rows.push(EntryRow { name: "", text: "", tint: .Plain })
+        for line in entry.more {
+            push_value(mut rows, "", line, .Plain, whole)
+        }
+    }
+    rows
+}
+
+priv fn draw_opened(log: LogView, entry: LogEntry, width: u64, height: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let r = read_log(entry.text)
+    let inner = std.num.max(std.u64.saturating_sub(width, 2), 1)
+    let rows = rows_of_entry(entry, r, inner)
+    let names = name_width(r)
+    // The names' column belongs to the fields, between the message and the trace.
+    let named = false
+    let top = std.num.min(log.opened_top, std.u64.saturating_sub(rows.len(), height))
+    v.col(width: .Fill, height: .Fill, padding: .x(1)) { v =>
+        for i in 0..rows.len() {
+            if i >= top + height { break }
+            if !rows[i].name.is_empty() { named = true }
+            if rows[i].text.is_empty() && rows[i].name.is_empty() { named = false }
+            if i < top { continue }
+            v.row(width: .Fill, height: .fixed(1)) { v =>
+                if named {
+                    v.text(ui.tokens.fit(rows[i].name, names - 2, .Middle), tui.TextOptions { foreground: th.link.foreground, width: .fixed(names.to_u16()) })
+                }
+                v.text(rows[i].text, foreground: tint_color(th, rows[i].tint))
+            }
+        }
+    }
+}
+
+/// Where scrolling an opened entry has to stop.
+pub fn last_opened_top(log: LogView, width: u64, height: u64) -> u64 {
+    match log.opened {
+        .Some(entry) => {
+            let rows = rows_of_entry(entry, read_log(entry.text), std.num.max(std.u64.saturating_sub(width, 2), 1))
+            std.u64.saturating_sub(rows.len(), height)
+        }
+        .None => 0,
+    }
+}
+
+priv fn no_run_words(log: LogView) -> str {
+    let name = match log.container {
+        .Some(container) => clean(container.as_str()),
+        .None => "this container",
+    }
+    "No previous run of $name. p shows the current one."
+}
+
+pub fn draw_log(log: LogView, opened: bool, width: u64, height: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    draw_log_summary(log, width, mut v)
+    draw_chips(log_chips(log), width, mut v)
+    if opened {
+        if log.opened is .Some(entry) { draw_opened(log, entry, width, height, mut v) }
+        return
+    }
+    v.col(width: .Fill, height: .Fill) { v =>
+        if log.shown.is_empty() {
+            let words = if !log.entries.is_empty() { "Nothing matches. esc removes the last filter." }
+                else if log.no_run { no_run_words(log) }
+                else if log.ended { "No log output." }
+                else if log.run == Run.Previous { "Reading the previous run..." }
+                else { "Waiting for output..." }
+            v.text("   $words", pen(th.quiet))
+        }
+        let words = search_words(log.search)
+        let shape = shape_of(log, width)
+        let used: u64 = 0
+        for i in log.top..log.shown.len() {
+            if used >= height { break }
+            if log.entry_at(i) is .Some(entry) {
+                used += if log.raw {
+                    draw_raw(entry, words, i == log.cursor, std.num.max(width, 1), height - used, mut v)
+                } else {
+                    draw_entry(log, entry, words, i == log.cursor, shape, height - used, mut v)
+                }
+            }
+        }
+    }
+}

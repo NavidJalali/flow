@@ -1,0 +1,129 @@
+namespace flow
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+priv fn split_all(chunks: Vec<str>) -> str {
+    let splitter = LineSplitter.new()
+    let out: Vec<str> = []
+    for chunk in chunks {
+        let raw = bytes_of(chunk)
+        splitter.push(raw.view_of(), mut out)
+    }
+    splitter.finish(mut out)
+    std.text.join(out, "|")
+}
+
+test "joins a line that arrives in pieces" {
+    assert split_all(["hel", "lo\nwor", "ld\n"]) == "hello|world"
+    assert split_all(["no newline at the end"]) == "no newline at the end"
+    assert split_all(["a\r\n\nb\n"]) == "a||b"
+}
+
+test "keeps a character that is split between two reads" {
+    let splitter = LineSplitter.new()
+    let out: Vec<str> = []
+    let raw = bytes_of("é\n")
+    splitter.push(raw[0..1], mut out)
+    splitter.push(raw[1..3], mut out)
+    assert out[0] == "é"
+}
+
+test "cuts an endless line instead of growing without bound" {
+    let long = ""
+    for _ in 0..40000u64 {
+        long.push("x")
+    }
+    let splitter = LineSplitter.new()
+    let out: Vec<str> = []
+    let raw = bytes_of(long)
+    splitter.push(raw.view_of(), mut out)
+    splitter.push(raw.view_of(), mut out)
+    let end = bytes_of("\nnext\n")
+    splitter.push(end.view_of(), mut out)
+    assert out.len() == 2
+    assert out[0].len() < 33000
+    assert out[0].ends_with("[cut]")
+    assert out[1] == "next"
+}
+
+test "a progress bar shows only where it got to" {
+    assert split_all(["get 10%\rget 55%\rget 100%\n"]) == "get 100%"
+    assert split_all(["get 10%\rget 55%\r\n"]) == "get 55%"
+    assert split_all(["\r\n"]) == ""
+}
+
+test "removes colour codes and expands tabs" {
+    assert split_all(["\u{1b}[31mred\u{1b}[0m\ta\n"]) == "red    a"
+}
+
+test "following a log has no request timeout to cut it off" {
+    let place = Place { context: id.ContextName.parse("c1")?, ns: id.Namespace.parse("shop")? }
+    let source = LogSource { place, name: id.ObjectName.parse("api-1")?, container: .None, run: .Current }
+    assert std.text.join(log_args(source), " ") == "--context c1 -n shop logs api-1 --follow --tail=1000"
+}
+
+test "a container and its previous run are asked for in words that are no flags of their own" {
+    let place = Place { context: id.ContextName.parse("c1")?, ns: id.Namespace.parse("shop")? }
+    let source = LogSource { place, name: id.ObjectName.parse("api-1")?, container: .Some(id.ContainerName.parse("proxy")?), run: .Current }
+    assert std.text.join(log_args(source), " ") == "--context c1 -n shop logs api-1 --container=proxy --follow --tail=1000"
+    source.run = .Previous
+    assert std.text.join(log_args(source), " ") == "--context c1 -n shop logs api-1 --container=proxy --previous --tail=1000"
+}
+
+priv fn streamed(pod: str, container: Option<id.ContainerName>, run: Run) -> str needs {
+    std.sys.Process,
+    std.sys.Clock,
+    std.os.Libc,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+} fails { std.Malformed } {
+    let commands = std.sync.Channel.new<LogRequest>(0)
+    defer std.sync.Channel.release(commands)
+    let results = std.sync.Channel.new<Msg>(0)
+    defer std.sync.Channel.release(results)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let place = Place { context: id.ContextName.parse("demo-a")?, ns: id.Namespace.parse("shop")? }
+    let kubectl = Kubectl { program: "testdata/fake-kubectl" }
+    let source = LogSource { place, name: id.ObjectName.parse(pod)?, container: container.clone(), run }
+    let _ = stream(kubectl, 7, source, commands, results, wake.waker())
+    let seen: Vec<str> = []
+    while results.len() > 0 {
+        match results.try_recv() {
+            .Ok(msg) => match msg {
+                .LogLines { session, lines } => {
+                    for line in lines {
+                        seen.push("$session:$line")
+                    }
+                }
+                .NoPreviousRun { session } => seen.push("$session never ran before"),
+                .LogEnded { session } => seen.push("$session ended"),
+                _ => seen.push("unexpected"),
+            },
+            .Err(_) => break,
+        }
+    }
+    std.text.join(seen, "; ")
+}
+
+test "streams a log, including what kubectl says on stderr, then reports the end" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        assert streamed("done", .None, .Current)? == "7:Defaulted container \"app\" out of: app, proxy; 7:started; 7:finished; 7 ended"
+    }
+}
+
+test "reads the previous run to its end" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let seen = streamed("api-7d9f-9mztr", .Some(id.ContainerName.parse("app")?), .Previous)?
+        assert seen.contains("7:FATAL cannot reach the database") && seen.ends_with("7 ended")
+    }
+}
+
+test "no previous run is told apart from other failures, whatever else kubectl prints" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        assert streamed("api-7d9f-9mztr", .Some(id.ContainerName.parse("proxy")?), .Previous)? == "7 never ran before; 7 ended"
+        assert streamed("gone", .None, .Previous)? == "7:Error from server (NotFound): pods \"gone\" not found; 7 ended"
+    }
+}

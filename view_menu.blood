@@ -1,0 +1,61 @@
+/// Draws a menu over the list.
+namespace flow
+
+const MENU_WIDTH: u64 = 48
+/// Borders, title, search line and the space around the choices.
+const MENU_CHROME: u64 = 7
+
+priv fn draw_choice(label: str, note: str, ticks: bool, ticked: bool, selected: bool, width: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let background = if selected { th.selected } else { tui.Color {} }
+    let tick = if !ticks { "" } else if ticked { "✓ " } else { "  " }
+    // A long note, such as an API group, gives way to the name.
+    let space = std.u64.saturating_sub(width, 7)
+    let note_room = std.num.max(std.u64.saturating_sub(space, text_width(label)), std.num.min(text_width(note), 8))
+    let remark = ui.tokens.fit(clean(note), note_room, .Middle)
+    let room = std.u64.saturating_sub(space, text_width(remark))
+    v.row(width: .Fill, height: .fixed(1), background: background) { v =>
+        v.text(if selected { "▌ $tick" } else { "  $tick" }, tui.TextOptions { foreground: th.accent.foreground, background })
+        v.text(ui.tokens.fit(clean(label), room, .Middle), tui.TextOptions { foreground: th.text.foreground, background, bold: selected || ticked })
+        v.spacer(.Fill, .fixed(1))
+        v.text_untrusted("$remark ", tui.TextOptions { foreground: th.quiet.foreground, background })
+    }
+}
+
+pub fn draw_menu(menu: Menu, screen_width: u64, screen_height: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let width = std.num.max(std.num.min(MENU_WIDTH, std.u64.saturating_sub(screen_width, 2)), 1)
+    let chrome = if menu.hint.is_empty() { MENU_CHROME } else { MENU_CHROME + 1 }
+    let height = std.num.max(std.u64.saturating_sub(screen_height, chrome), 1)
+    let look = dialog_box(th)
+    look.min_width = width.to_u16()
+    look.max_width = width.to_u16()
+    look.padding = .xy(1, 0)
+    let inner = std.u64.saturating_sub(width, 4)
+    v.overlay("menu", look) { v =>
+        v.text(ui.tokens.fit(clean(menu.title), inner, .Middle), strong(th.title))
+        if menu.kind != MenuKind.Actions {
+            v.text(ui.tokens.fit("› ${menu.query}█", inner, .Left), pen(th.accent))
+        }
+        v.text(" ")
+        let shown = menu.shown()
+        if shown.is_empty() {
+            // The palette also takes a namespace by name.
+            let found = if menu.kind == MenuKind.Palette { typed_namespace(menu.query) } else { Option<id.Namespace>.None }
+            match found {
+                .Some(ns) => v.text(ui.tokens.fit("switch to namespace ${ns.as_str()}", inner, .Middle), pen(th.text)),
+                .None => v.text("Nothing matches.", pen(th.quiet)),
+            }
+        }
+        let first = if menu.cursor >= height { menu.cursor + 1 - height } else { 0 }
+        for i in first..shown.len() {
+            if i - first >= height { break }
+            match shown[i] {
+                .Known { item } => draw_choice(menu.items[item].label, menu.items[item].note, menu.kind.ticks(),
+                    menu.items[item].ticked, i == menu.cursor, inner, mut v),
+                .AsTyped { .. } => draw_choice(menu.query.trim(), "as typed", false, false, i == menu.cursor, inner, mut v),
+            }
+        }
+        if !menu.hint.is_empty() { v.text(ui.tokens.fit(clean(menu.hint), inner, .Right), pen(th.quiet)) }
+    }
+}

@@ -1,0 +1,781 @@
+namespace flow
+
+priv fn at(place: Place) -> str {
+    "${place.context.as_str()} ${place.ns.as_str()}"
+}
+
+priv fn describe(req: Request) -> str {
+    match req {
+        .Open { context } => match context {
+            .Some(name) => "open ${name.as_str()}",
+            .None => "open current",
+        },
+        .Rows { listing } => match listing {
+            .Contexts => "rows contexts",
+            .Cluster { target } => match target.resource {
+                .PodsOf { workload, name } => "rows ${at(target.place)} pods of ${workload.kubectl()}/${name.as_str()}",
+                _ => "rows ${at(target.place)} ${target.resource.kubectl()}",
+            },
+        },
+        .Yaml { target, name } => "yaml ${target.resource.kubectl()} ${name.as_str()}",
+        .Describe { target, name } => "describe ${target.resource.kubectl()} ${name.as_str()}",
+        .Containers { place, name } => "containers ${at(place)} ${name.as_str()}",
+        .Owner { place, name } => "owner ${at(place)} ${name.as_str()}",
+        .Pause => "pause",
+        .DeletePod { place, name } => "delete ${at(place)} ${name.as_str()}",
+        .Restart { place, workload, name } => "restart ${at(place)} ${workload.kubectl()} ${name.as_str()}",
+        .Scale { place, workload, name, replicas } =>
+            "scale ${at(place)} ${workload.kubectl()} ${name.as_str()} $replicas",
+    }
+}
+
+priv fn place_of(context: str, ns: str) -> Place fails { std.Malformed } {
+    Place { context: id.ContextName.parse(context)?, ns: id.Namespace.parse(ns)? }
+}
+
+priv fn object(raw: str) -> id.ObjectName fails { std.Malformed } {
+    id.ObjectName.parse(raw)?
+}
+
+priv fn selected_name(s: State) -> str {
+    match s.selected {
+        .Some(.Object { name }) => name.as_str(),
+        .Some(.Context { name }) => name.as_str(),
+        .Some(.Group { app }) => match app {
+            .Some(name) => "group ${name.as_str()}",
+            .None => "group other",
+        },
+        .None => "",
+    }
+}
+
+priv fn owner_arrives(mut s: State, name: str, owner: str) fails { std.Malformed } {
+    let place = place_of("c1", "shop")?
+    apply(mut s, .Owner { place, name: object(name)?, owner: parse_owner(owner) })
+}
+
+priv fn sent(mut s: State) -> str {
+    let out: Vec<str> = []
+    for req in s.outbox {
+        out.push(describe(req))
+    }
+    s.outbox.clear()
+    std.text.join(out, "; ")
+}
+
+priv fn press(mut s: State, code: u32) -> bool {
+    on_key(mut s, code, 0)
+}
+
+priv fn type_text(mut s: State, text: str) {
+    for c in text.chars() {
+        let _ = on_key(mut s, c, 0)
+    }
+}
+
+priv fn table_of(names: str) -> Table {
+    let text = "NAME                READY\n"
+    for name in names.split(" ") {
+        text.push(name)
+        for _ in name.len()..20 {
+            text.push(" ")
+        }
+        text.push("2/3\n")
+    }
+    parse_table(text)
+}
+
+priv fn feed(mut s: State, names: str) {
+    if s.listing() is .Some(listing) {
+        apply(mut s, .Rows { listing: listing.clone(), table: table_of(names) })
+    }
+}
+
+/// A state that has opened context `c1`, namespace `shop`, and listed `names`.
+priv fn opened(names: str) -> State fails { std.Malformed } {
+    let s = State.new()
+    apply(mut s, .Opened { place: place_of("c1", "shop")? })
+    feed(mut s, names)
+    s.outbox.clear()
+    s
+}
+
+test "starts by opening the current context, then lists pods" {
+    let s = State.new()
+    assert sent(mut s) == "open current"
+    apply(mut s, .Opened { place: place_of("c1", "shop")? })
+    assert sent(mut s) == "rows c1 shop pods"
+}
+
+test "ignores rows that arrive for a target the user has left" {
+    let s = opened("api db")?
+    let old: Listing = .Cluster { target: Target { place: place_of("c1", "shop")?, resource: .Pods } }
+    let _ = press(mut s, '2')
+    apply(mut s, .Rows { listing: old, table: table_of("stale") })
+    assert s.table.rows.len() == 0
+}
+
+test "the selection follows the object when rows move" {
+    let s = opened("api db web")?
+    let _ = press(mut s, 'j')
+    assert selected_name(s) == "db"
+    feed(mut s, "aaa api db web")
+    assert selected_name(s) == "db"
+    assert s.cursor == 2
+}
+
+test "deleting a pod waits for its owner and then an explicit y" {
+    let s = opened("api db")?
+    let _ = press(mut s, 'd')
+    assert sent(mut s) == "owner c1 shop api"
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == ""
+    owner_arrives(mut s, "api", "ReplicaSet/api-1")?
+    assert s.warning.contains("replacement")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == ""
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "delete c1 shop api"
+    assert s.mode == Mode.List
+}
+
+test "cancelling a confirmation sends nothing" {
+    let s = opened("api")?
+    let _ = press(mut s, 'd')
+    let _ = sent(mut s)
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = press(mut s, 'y')
+    // Outside the dialog `y` only shows YAML.
+    assert sent(mut s) == "yaml pods api"
+    assert s.unfinished == 0
+}
+
+test "the confirmed object is the one named in the dialog, even if rows change" {
+    let s = opened("api db")?
+    let _ = press(mut s, 'd')
+    owner_arrives(mut s, "api", "/")?
+    feed(mut s, "db web")
+    let _ = sent(mut s)
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "delete c1 shop api"
+}
+
+test "each action is only offered where it applies" {
+    let s = opened("api")?
+    let _ = press(mut s, 'r')
+    let _ = press(mut s, 's')
+    assert s.mode == Mode.List
+    let _ = press(mut s, '2')
+    feed(mut s, "api")
+    let _ = sent(mut s)
+    let _ = press(mut s, 'd')
+    assert s.mode == Mode.List
+    assert sent(mut s) == ""
+}
+
+test "restarts a deployment after confirmation" {
+    let s = opened("api")?
+    let _ = press(mut s, '2')
+    feed(mut s, "api")
+    let _ = sent(mut s)
+    let _ = press(mut s, 'r')
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "restart c1 shop deployments api"
+}
+
+test "scales to exactly the typed count, showing the current one" {
+    let s = opened("db")?
+    let _ = press(mut s, '3')
+    feed(mut s, "db")
+    let _ = sent(mut s)
+    let _ = press(mut s, 's')
+    assert s.input == ""
+    assert s.current_replicas == 3
+    type_text(mut s, "x57")
+    let _ = press(mut s, terminal.KEY_BACKSPACE)
+    assert s.input == "5"
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == ""
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "scale c1 shop statefulsets db 5"
+}
+
+test "filtering narrows the list and keys typed there are text" {
+    let s = opened("api quick-worker")?
+    let _ = press(mut s, '/')
+    assert !press(mut s, 'q')
+    assert s.lines.len() == 1
+    assert selected_name(s) == "quick-worker"
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.List
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.lines.len() == 2
+}
+
+test "the command line opens any resource type" {
+    let s = opened("api")?
+    let _ = press(mut s, ':')
+    type_text(mut s, "svc")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "rows c1 shop services"
+}
+
+test "the command line refuses flags" {
+    let s = opened("api")?
+    let _ = press(mut s, ':')
+    type_text(mut s, "-A")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == ""
+    assert s.notice is .Problem { .. }
+}
+
+test "shows, scrolls and closes a manifest" {
+    let s = opened("api")?
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "yaml pods api"
+    let target = Target { place: place_of("c1", "shop")?, resource: .Pods }
+    apply(mut s, .Yaml { target, name: object("api")?, text: "a: 1\nb: 2\nc: 3\n" })
+    assert s.yaml_lines.len() == 3
+    let _ = press(mut s, 'j')
+    assert s.yaml_top == 1
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.List
+}
+
+test "q quits from the list and ctrl-c quits from anywhere" {
+    let s = opened("api")?
+    assert press(mut s, 'q')
+    let _ = press(mut s, '/')
+    assert on_key(mut s, 'c', terminal.MOD_CTRL)
+}
+
+test "remembers a confirmed change until its result comes back" {
+    let s = opened("api")?
+    assert s.unfinished == 0
+    let _ = press(mut s, 'd')
+    owner_arrives(mut s, "api", "/")?
+    assert s.unfinished == 0
+    let _ = press(mut s, 'y')
+    assert s.unfinished == 1
+    apply(mut s, .Failed { error: "unrelated listing problem" })
+    assert s.unfinished == 1
+    apply(mut s, .ChangeFailed { error: "forbidden" })
+    assert s.unfinished == 0
+    assert s.notice is .Problem { .. }
+}
+
+test "namespaces are a list like any other, starting on the current one" {
+    let s = opened("api")?
+    let _ = press(mut s, 'n')
+    assert sent(mut s) == "rows c1 shop namespaces"
+    feed(mut s, "default shop billing")
+    assert selected_name(s) == "shop"
+    let _ = press(mut s, 'g')
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "rows c1 billing pods"
+}
+
+test "contexts are a list too, and choosing one leads on to its namespaces" {
+    let s = opened("api")?
+    let _ = press(mut s, 'c')
+    assert sent(mut s) == "rows contexts"
+    feed(mut s, "c1 c2")
+    assert selected_name(s) == "c1"
+    let _ = press(mut s, 'j')
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "open c2"
+    apply(mut s, .Opened { place: place_of("c2", "shop")? })
+    assert sent(mut s) == "rows c2 shop namespaces"
+    feed(mut s, "default shop")
+    assert selected_name(s) == "shop"
+}
+
+test "a context name containing slashes can be selected" {
+    let s = opened("api")?
+    let _ = press(mut s, 'c')
+    let _ = sent(mut s)
+    apply(mut s, .Rows { listing: .Contexts, table: parse_table("NAME\narn:aws:eks:eu:1:cluster/prod\n") })
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "open arn:aws:eks:eu:1:cluster/prod"
+}
+
+test "y shows the manifest of anything, including a namespace" {
+    let s = opened("api")?
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "yaml pods api"
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = press(mut s, 'n')
+    feed(mut s, "shop")
+    let _ = sent(mut s)
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "yaml namespaces shop"
+}
+
+test "a namespace or a context can never be deleted, restarted or scaled" {
+    let s = opened("api")?
+    let _ = press(mut s, 'n')
+    feed(mut s, "shop")
+    let _ = sent(mut s)
+    type_text(mut s, "drsy")
+    assert sent(mut s) == "yaml namespaces shop"
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = press(mut s, 'c')
+    feed(mut s, "c1")
+    let _ = sent(mut s)
+    type_text(mut s, "drsy")
+    assert sent(mut s) == ""
+    assert s.mode == Mode.List
+}
+
+test "tab walks through every list" {
+    let s = opened("api")?
+    let _ = press(mut s, 'c')
+    let _ = sent(mut s)
+    let seen: Vec<str> = []
+    for _ in 0..5u64 {
+        let _ = press(mut s, terminal.KEY_TAB)
+        seen.push(sent(mut s))
+    }
+    assert std.text.join(seen, "; ") == "rows c1 shop namespaces; rows c1 shop pods; rows c1 shop deployments; rows c1 shop statefulsets; rows contexts"
+}
+
+test "no action is possible while a new context is still opening" {
+    let s = opened("api")?
+    let _ = press(mut s, 'c')
+    feed(mut s, "c2")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = sent(mut s)
+    let _ = press(mut s, 'd')
+    let _ = press(mut s, '2')
+    let _ = press(mut s, 'n')
+    assert sent(mut s) == ""
+}
+
+test "a namespace can be typed when listing them is not allowed" {
+    let s = opened("api")?
+    let _ = press(mut s, ':')
+    type_text(mut s, "ns team-x")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "rows c1 team-x pods"
+}
+
+test "an impossible typed namespace is refused" {
+    let s = opened("api")?
+    let _ = press(mut s, ':')
+    type_text(mut s, "ns -A")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == ""
+    assert s.notice is .Problem { .. }
+}
+
+test "the namespace chosen for a context comes back when it opens again" {
+    let s = opened("api")?
+    let _ = press(mut s, ':')
+    type_text(mut s, "ns billing")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = sent(mut s)
+    apply(mut s, .Opened { place: place_of("c2", "shop")? })
+    assert sent(mut s) == "rows c2 shop pods"
+    apply(mut s, .Opened { place: place_of("c1", "shop")? })
+    assert sent(mut s) == "rows c1 billing pods"
+}
+
+priv fn on_workloads(key: u32, names: str) -> State fails { std.Malformed } {
+    let s = opened("api")?
+    let _ = press(mut s, key)
+    feed(mut s, names)
+    let _ = sent(mut s)
+    s
+}
+
+test "enter on a deployment or stateful set shows its pods" {
+    let s = on_workloads('2', "api web")?
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "rows c1 shop pods of deployments/api"
+    let t = on_workloads('3', "db")?
+    let _ = press(mut t, terminal.KEY_ENTER)
+    assert sent(mut t) == "rows c1 shop pods of statefulsets/db"
+}
+
+test "escape returns to the workload, after clearing any filter" {
+    let s = on_workloads('2', "api web")?
+    let _ = press(mut s, 'j')
+    let _ = press(mut s, terminal.KEY_ENTER)
+    feed(mut s, "web-1 web-2")
+    let _ = sent(mut s)
+    let _ = press(mut s, '/')
+    type_text(mut s, "web")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert sent(mut s) == ""
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert sent(mut s) == "rows c1 shop deployments"
+    feed(mut s, "api web")
+    assert selected_name(s) == "web"
+}
+
+test "a workload's pods can be deleted and viewed like any pod" {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, terminal.KEY_ENTER)
+    feed(mut s, "api-1")
+    let _ = sent(mut s)
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "yaml pods api-1"
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = press(mut s, 'r')
+    let _ = press(mut s, 's')
+    assert s.mode == Mode.List
+    let _ = press(mut s, 'd')
+    assert sent(mut s) == "owner c1 shop api-1"
+}
+
+test "enter never shows YAML, and says how to" {
+    let s = opened("api")?
+    let _ = press(mut s, ':')
+    type_text(mut s, "svc")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    feed(mut s, "api")
+    let _ = sent(mut s)
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == ""
+    assert s.mode == Mode.List
+    assert s.notice is .Hint { .. }
+}
+
+priv fn log_sent(mut s: State) -> str {
+    let out: Vec<str> = []
+    for req in s.log_outbox {
+        match req {
+            .Read { session, source } => {
+                let line = "${if source.run == Run.Previous { "previous" } else { "follow" }} $session ${at(source.place)} ${source.name.as_str()}"
+                if source.container is .Some(container) { line.push(" ${container.as_str()}") }
+                out.push(line)
+            }
+            .Stop => out.push("stop"),
+        }
+    }
+    s.log_outbox.clear()
+    std.text.join(out, "; ")
+}
+
+priv fn in_logs() -> State fails { std.Malformed } {
+    let s = opened("api db")?
+    let _ = press(mut s, terminal.KEY_ENTER)
+    s
+}
+
+priv fn log_batch(mut s: State, from: u64, to: u64) {
+    let lines: Vec<str> = []
+    for i in from..to {
+        lines.push("line $i")
+    }
+    let session = s.log.session
+    apply(mut s, .LogLines { session, lines })
+}
+
+test "enter on a pod follows its logs and pauses the listing" {
+    let s = in_logs()?
+    assert s.mode == Mode.Logs
+    assert log_sent(mut s) == "follow 1 c1 shop api"
+    assert sent(mut s) == "containers c1 shop api; pause"
+}
+
+test "leaving the logs stops them and lists again, keeping the selection" {
+    let s = in_logs()?
+    let _ = log_sent(mut s)
+    let _ = sent(mut s)
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.List
+    assert log_sent(mut s) == "stop"
+    assert sent(mut s) == "rows c1 shop pods"
+    assert selected_name(s) == "api"
+    assert s.table.rows.len() == 2
+    assert s.log.entries.is_empty()
+}
+
+test "lines from a log that was closed are ignored" {
+    let s = in_logs()?
+    let old = s.log.session
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let lines: Vec<str> = []
+    lines.push("stale")
+    apply(mut s, .LogLines { session: old, lines })
+    assert s.log.entries.is_empty()
+}
+
+test "moving pauses the log, and G follows again" {
+    let s = in_logs()?
+    log_batch(mut s, 0, 100)
+    assert s.log.following
+    let _ = press(mut s, 'k')
+    assert !s.log.following && s.log.cursor == 98
+    log_batch(mut s, 100, 150)
+    assert s.log.cursor == 98
+    let _ = press(mut s, 'G')
+    assert s.log.following && s.log.cursor == 149
+}
+
+test "a log is searched with / and esc takes the search away before leaving" {
+    let s = in_logs()?
+    log_batch(mut s, 0, 100)
+    let _ = press(mut s, '/')
+    type_text(mut s, "line 9q")
+    let _ = press(mut s, terminal.KEY_BACKSPACE)
+    assert s.log.shown.len() == 19
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.Logs
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.Logs && s.log.shown.len() == 100
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.List
+}
+
+test "escape while typing a log search drops it" {
+    let s = in_logs()?
+    log_batch(mut s, 0, 10)
+    let _ = press(mut s, '/')
+    type_text(mut s, "zzz")
+    assert s.log.shown.is_empty()
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.Logs && s.log.shown.len() == 10
+}
+
+test "the level menu filters the log and returns to it" {
+    let s = in_logs()?
+    let session = s.log.session
+    apply(mut s, .LogLines { session, lines: ["ERROR a", "INFO b", "plain"] })
+    let _ = press(mut s, 'f')
+    assert s.mode == Mode.Menu
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.log.shown.len() == 1
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.Logs && s.log.shown.len() == 1
+    let _ = press(mut s, 'f')
+    let _ = press(mut s, ' ')
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.log.shown.len() == 3
+}
+
+test "an opened entry stays while the log goes on behind it" {
+    let s = in_logs()?
+    log_batch(mut s, 0, 10)
+    let _ = press(mut s, 'k')
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.LogEntry
+    log_batch(mut s, 10, 20)
+    assert s.log.entries.len() == 20
+    if s.log.opened is .Some(entry) { assert entry.text == "line 8" } else { assert false }
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.Logs && s.log.cursor == 8
+}
+
+test "nothing opens in an empty log" {
+    let s = in_logs()?
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, 'f')
+    let codes: Vec<u32> = ['j', 'k', 'g', 'G', 'w', 'r']
+    for code in codes {
+        let _ = press(mut s, code)
+    }
+    assert s.mode == Mode.Logs
+}
+
+priv const TWO_APPS: str = "NAME    READY   STATUS    RESTARTS   AGE   LABELS\napi-1   1/1     Running   0          9d    app=api\napi-2   1/1     Error     3          2d    app=api\nweb-1   1/1     Running   0          5d    app=web\n"
+
+priv fn listing_text(mut s: State, text: str) {
+    if s.listing() is .Some(listing) {
+        apply(mut s, .Rows { listing: listing.clone(), table: parse_table(text) })
+    }
+}
+
+priv fn two_apps() -> State fails { std.Malformed } {
+    let s = opened("x")?
+    listing_text(mut s, TWO_APPS)
+    let _ = press(mut s, 'g')
+    s
+}
+
+test "b groups by app and enter folds a heading" {
+    let s = two_apps()?
+    let _ = press(mut s, 'b')
+    assert s.lines.len() == 5
+    let _ = press(mut s, 'g')
+    assert selected_name(s) == "group api"
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.lines.len() == 3
+    assert selected_name(s) == "group api"
+    let _ = press(mut s, 'd')
+    let _ = press(mut s, 'y')
+    assert s.mode == Mode.List && sent(mut s) == ""
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, 'j')
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.Logs
+}
+
+test "grouping other lists says why it cannot" {
+    let s = on_workloads('2', "api web")?
+    let _ = press(mut s, 'b')
+    assert s.lines.len() == 2
+    assert s.notice is .Hint { .. }
+}
+
+test "the cursor stays on its pod through sorting, filtering and refreshing" {
+    let s = two_apps()?
+    let _ = press(mut s, 'j')
+    assert selected_name(s) == "api-2"
+    s.narrowing.sort_by(.Age)
+    rearrange(mut s)
+    assert selected_name(s) == "api-2" && s.cursor == 0
+    s.narrowing.toggle_filter(.Restarted)
+    rearrange(mut s)
+    assert selected_name(s) == "api-2" && s.lines.len() == 1
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    listing_text(mut s, TWO_APPS.replace("api-1 ", "aaa-1 ").replace("web-1", "api-0"))
+    assert selected_name(s) == "api-2" && s.cursor == 2
+}
+
+test "a search is kept for its list and does not follow to others" {
+    let s = two_apps()?
+    let _ = press(mut s, '/')
+    type_text(mut s, "web")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, '2')
+    feed(mut s, "api web")
+    assert s.lines.len() == 2
+    let _ = press(mut s, '1')
+    listing_text(mut s, TWO_APPS)
+    assert s.narrowing.search == "web" && s.lines.len() == 1
+}
+
+test "a filter outlives the app it asks for, and can still be removed" {
+    let s = two_apps()?
+    s.narrowing.toggle_filter(.OfApp { app: .Some(id.AppName.parse("api")?) })
+    rearrange(mut s)
+    listing_text(mut s, "NAME    READY   STATUS    RESTARTS   AGE   LABELS\nweb-1   1/1     Running   0          5d    app=web\n")
+    assert s.lines.is_empty() && s.narrowing.filters.len() == 1
+    let _ = press(mut s, 'j')
+    let _ = press(mut s, 'd')
+    assert s.mode == Mode.List
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.lines.len() == 1 && selected_name(s) == "web-1"
+}
+
+test "a table without names keeps kubectl's order" {
+    let s = opened("x")?
+    let _ = press(mut s, ':')
+    type_text(mut s, "events")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    listing_text(mut s, "LAST SEEN   REASON\n5m          Zed\n9m          Abc\n")
+    assert s.lines[0] is .Item { entry: 0 }
+    assert s.narrowing.steps.is_empty()
+}
+
+test "a remembered order survives a type changing its columns" {
+    let s = opened("x")?
+    let _ = press(mut s, ':')
+    type_text(mut s, "widgets")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    listing_text(mut s, "NAME   A   B   C\nx      1   2   9\ny      1   2   3\n")
+    s.narrowing.sort_by(.Column { title: "C" })
+    rearrange(mut s)
+    assert selected_name(s) == "x" && s.cursor == 1
+    listing_text(mut s, "NAME   C   A\nx      9   1\ny      3   1\n")
+    assert s.cursor == 1
+    listing_text(mut s, "NAME   A\nx      1\ny      1\n")
+    assert s.narrowing.sort.by == SortBy.Name && s.narrowing.steps.is_empty()
+    assert s.lines.len() == 2
+}
+
+test "a list that was empty is still by name once it fills" {
+    let s = opened("x")?
+    s.narrowing.sort_by(.Name)
+    listing_text(mut s, "")
+    listing_text(mut s, TWO_APPS)
+    assert s.narrowing.sort.by == SortBy.Name && s.narrowing.sort.reversed
+}
+
+priv fn vitals_sent(mut s: State) -> str {
+    let out: Vec<str> = []
+    for req in s.vitals_outbox {
+        match req {
+            .Watch { place } => out.push("watch ${at(place)}"),
+            .Stop => out.push("stop"),
+        }
+    }
+    s.vitals_outbox.clear()
+    std.text.join(out, "; ")
+}
+
+test "vitals are collected only while pods are looked at" {
+    let s = State.new()
+    apply(mut s, .Opened { place: place_of("c1", "shop")? })
+    assert vitals_sent(mut s) == "watch c1 shop"
+    feed(mut s, "api")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert vitals_sent(mut s) == ""
+    let _ = press(mut s, '2')
+    assert vitals_sent(mut s) == "stop"
+    feed(mut s, "api")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert vitals_sent(mut s) == "watch c1 shop"
+}
+
+priv fn use_of(pod: str, memory: str) -> Vec<Usage> {
+    parse_usage("POD     NAME    CPU(cores)   MEMORY(bytes)\n$pod   app     10m          $memory\n")
+}
+
+test "measurements of another place are ignored, and do not carry over" {
+    let s = opened("api-1 api-2")?
+    apply(mut s, .Usage { place: place_of("c1", "other")?, usage: use_of("api-1", "5Mi") })
+    assert s.metrics.of("api-1") is .None
+    apply(mut s, .Usage { place: place_of("c1", "shop")?, usage: use_of("api-1", "5Mi") })
+    assert s.metrics.of("api-1") is .Some(_)
+    let _ = press(mut s, ':')
+    type_text(mut s, "ns other")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.metrics.of("api-1") is .None
+}
+
+test "pods sort by memory with the largest first" {
+    let s = opened("api-1 api-2 api-3")?
+    let text = "POD     NAME   CPU(cores)   MEMORY(bytes)\napi-1   app    1m           900Mi\napi-2   app    1m           2000Mi\n"
+    apply(mut s, .Usage { place: place_of("c1", "shop")?, usage: parse_usage(text) })
+    let _ = press(mut s, 'o')
+    type_text(mut s, "memory")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, 'g')
+    assert selected_name(s) == "api-2"
+    let _ = press(mut s, 'G')
+    assert selected_name(s) == "api-3"
+}
+
+test "pods close to their memory limit, or without one, can be filtered for" {
+    let s = opened("api-1 api-2 api-3")?
+    let specs = "P\tapi-1\nC\tapp\t\t\t\t1Gi\t\t\nP\tapi-2\nC\tapp\t\t\t\t\t\t\nP\tapi-3\nC\tapp\t\t\t\t1Gi\t\t\n"
+    s.narrowing.toggle_filter(.NoMemoryLimit)
+    rearrange(mut s)
+    assert s.lines.is_empty()
+    apply(mut s, .Specs { place: place_of("c1", "shop")?, specs: parse_specs(specs) })
+    apply(mut s, .Usage { place: place_of("c1", "shop")?, usage: use_of("api-1", "900Mi") })
+    assert s.lines.len() == 1 && selected_name(s) == "api-2"
+    s.narrowing.toggle_filter(.NoMemoryLimit)
+    let _ = press(mut s, 'f')
+    assert open_labels(s).contains("near memory limit") && open_labels(s).contains("no memory limit")
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    s.narrowing.toggle_filter(.NearMemoryLimit)
+    rearrange(mut s)
+    assert s.lines.len() == 1 && selected_name(s) == "api-1"
+}
+
+test "vitals stay with their pod while the list moves" {
+    let s = opened("api-1 api-2")?
+    let _ = press(mut s, 'v')
+    feed(mut s, "aaa api-1 api-2")
+    if s.vitals_name is .Some(name) { assert name.as_str() == "api-1" } else { assert false }
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.Logs
+}

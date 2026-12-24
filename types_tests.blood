@@ -1,0 +1,136 @@
+namespace flow
+
+priv const TYPES: str = "NAME              SHORTNAMES   APIVERSION                     NAMESPACED   KIND\nservices          svc          v1                             true         Service\nserviceaccounts   sa           v1                             true         ServiceAccount\nclusterroles                   rbac.authorization.k8s.io/v1   false        ClusterRole\ncertificates      cert,certs   cert-manager.io/v1             true         Certificate\ncertificates                   networking.example.dev/v1      true         Certificate\nservices          ksvc         serving.knative.dev/v1         true         Service\nBad_Name                       odd.dev/v1                     true         Odd\n"
+
+priv fn ask_words(mut s: State) -> str {
+    let out: Vec<str> = []
+    for context in s.types_outbox {
+        out.push(context.as_str())
+    }
+    s.types_outbox.clear()
+    std.text.join(out, " ")
+}
+
+priv fn types_arrive(mut s: State, context: str) fails { std.Malformed } {
+    apply(mut s, .Types { context: id.ContextName.parse(context)?, types: parse_types(TYPES) })
+}
+
+test "types are read with their short names, singular and group" {
+    let types = parse_types(TYPES)
+    let out: Vec<str> = []
+    for each in types {
+        let line = "${each.name.as_str()}/${each.singular.as_str()}"
+        for short in each.short_names {
+            line.push(" ${short.as_str()}")
+        }
+        if each.group is .Some(group) { line.push(" @${group.as_str()}") }
+        out.push(line)
+    }
+    assert std.text.join(out, "; ") == "certificates.cert-manager.io/certificate cert certs @cert-manager.io; certificates.networking.example.dev/certificate @networking.example.dev; clusterroles/clusterrole @rbac.authorization.k8s.io; serviceaccounts/serviceaccount sa; services/service svc; services.serving.knative.dev/service ksvc @serving.knative.dev"
+}
+
+test "text that is no table of types gives none" {
+    assert parse_types("").is_empty()
+    assert parse_types("something else\nentirely\n").is_empty()
+}
+
+test "the cluster's own types are found by a part of their name, short name or group" {
+    let s = opened("api")?
+    types_arrive(mut s, "c1")?
+    assert go(mut s, "acc") == "rows c1 shop serviceaccounts"
+    assert go(mut s, "sa") == "rows c1 shop serviceaccounts"
+    assert go(mut s, "serviceaccount") == "rows c1 shop serviceaccounts"
+    assert go(mut s, "cert-man") == "rows c1 shop certificates.cert-manager.io"
+    assert go(mut s, "rbac") == "rows c1 shop clusterroles"
+    assert go(mut s, "ksvc") == "rows c1 shop services.serving.knative.dev"
+}
+
+test "everyday types stay first, and none is listed twice" {
+    let s = opened("api")?
+    types_arrive(mut s, "c1")?
+    let _ = press(mut s, ':')
+    assert open_labels(s).starts_with("pods, deployments, statefulsets, daemonsets")
+    assert open_labels(s).ends_with("contexts, certificates.cert-manager.io, certificates.networking.example.dev, clusterroles, serviceaccounts, services.serving.knative.dev")
+    type_text(mut s, "serv")
+    assert open_labels(s) == "services, serviceaccounts, services.serving.knative.dev, <serv>"
+}
+
+test "a type the cluster did not name can still be typed" {
+    let s = opened("api")?
+    types_arrive(mut s, "c1")?
+    assert go(mut s, "widgets.example.com") == "rows c1 shop widgets.example.com"
+}
+
+test "types are asked for once per opened context, and never mixed up" {
+    let s = State.new()
+    assert ask_words(mut s) == ""
+    apply(mut s, .Opened { place: place_of("c1", "shop")? })
+    assert ask_words(mut s) == "c1"
+    let _ = press(mut s, '2')
+    assert ask_words(mut s) == ""
+    apply(mut s, .Opened { place: place_of("c2", "shop")? })
+    assert ask_words(mut s) == "c2"
+    types_arrive(mut s, "c1")?
+    let _ = press(mut s, ':')
+    assert !open_labels(s).contains("serviceaccounts")
+    types_arrive(mut s, "c2")?
+    assert open_labels(s).contains("serviceaccounts")
+}
+
+test "types that arrive while choosing keep what was typed and picked" {
+    let s = opened("api")?
+    let _ = press(mut s, ':')
+    type_text(mut s, "se")
+    let _ = press(mut s, terminal.KEY_DOWN)
+    let _ = press(mut s, terminal.KEY_DOWN)
+    assert open_labels(s).starts_with("services, secrets, <se>, statefulsets, ")
+    let _ = press(mut s, terminal.KEY_DOWN)
+    types_arrive(mut s, "c1")?
+    s.outbox.clear()
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "rows c1 shop statefulsets"
+}
+
+test "a failure is told in the palette, and asked again when it opens" {
+    let s = opened("api")?
+    let _ = ask_words(mut s)
+    apply(mut s, .TypesFailed { context: id.ContextName.parse("c1")?, error: "no route" })
+    let _ = press(mut s, ':')
+    assert ask_words(mut s) == "c1"
+    assert open_labels(s).starts_with("pods, ")
+    if s.menu is .Some(menu) { assert menu.hint.contains("no route") }
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = press(mut s, ':')
+    assert ask_words(mut s) == ""
+}
+
+test "asks kubectl for every type that can be listed" {
+    provide { std.sys.Host } {
+        let found = find_types(fake(), id.ContextName.parse("demo-a")?)
+        assert found is .Types { context: _, types } && types.len() == 4
+    }
+}
+
+test "one broken API group does not hide the other types" {
+    provide { std.sys.Host } {
+        let found = find_types(fake(), id.ContextName.parse("demo-b")?)
+        assert found is .Types { context: _, types } && types.len() == 1
+    }
+}
+
+test "a cluster that names no types is a failure with its reason" {
+    provide { std.sys.Host } {
+        let found = find_types(fake(), id.ContextName.parse("demo-c")?)
+        assert found is .TypesFailed { context: _, error } && error.contains("demo outage")
+    }
+}
+
+test "a long group never crowds out the type's name" {
+    let s = showing('1', PODS)?
+    apply(mut s, .Types { context: id.ContextName.parse("prod-eu")?, types: parse_types("NAME                              SHORTNAMES   APIVERSION                                 NAMESPACED   KIND\nvalidatingadmissionpolicies                    admissionregistration.k8s.io/v1            false        ValidatingAdmissionPolicy\n") })
+    let _ = on_key(mut s, ':', 0)
+    type_text(mut s, "validating")
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("validatingadmissionpolicies")
+}

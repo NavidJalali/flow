@@ -1,0 +1,314 @@
+/// The log on screen: its entries, how they are narrowed, and where the reader
+/// is. Adding a line costs the same however long the log has become.
+namespace flow
+
+/// The most text kept, for logs with very long lines.
+pub const MAX_LOG_BYTES: u64 = 32_000_000
+/// Longer traces go on in an entry of their own, so that old ones can go.
+const MAX_FOLDED: u64 = 500
+
+/// A line, and those folded into it, such as its stack trace.
+pub struct LogEntry {
+    text: str
+    more: Vec<str>
+    level: Level
+    timed: bool
+}
+
+/// One way in which the log is narrowed.
+@derive(std.Eq, Copy)
+pub enum LogStep {
+    Search
+    OfLevel { level: Level }
+}
+
+pub struct LogView {
+    name: Option<id.ObjectName>
+    /// Tells lines of the current log from those of one already closed.
+    session: u64
+    /// `None` for the one kubectl picks, until it is known which that is.
+    container: Option<id.ContainerName>
+    run: Run
+    roster: Roster
+    /// Whether a previous run was asked for and there is none.
+    no_run: bool
+    entries: std.VecDeque<LogEntry>
+    /// The number of the oldest entry kept. Numbers are never used again.
+    first: u64
+    /// The numbers of the entries that match, in order.
+    shown: std.VecDeque<u64>
+    lines: u64
+    bytes: u64
+    errors: u64
+    warnings: u64
+    timed: u64
+    leveled: u64
+    search: str
+    /// What is active, oldest first.
+    steps: Vec<LogStep>
+    /// Positions in `shown`.
+    cursor: u64
+    top: u64
+    following: bool
+    ended: bool
+    wrap: bool
+    raw: bool
+    /// A copy, so that it stays when the log moves on.
+    opened: Option<LogEntry>
+    opened_top: u64
+}
+
+pub fn LogView.new() -> LogView {
+    LogView {
+        name: .None,
+        session: 0,
+        container: .None,
+        run: .Current,
+        roster: .Asked,
+        no_run: false,
+        entries: std.VecDeque.new<LogEntry>(),
+        first: 0,
+        shown: std.VecDeque.new<u64>(),
+        lines: 0,
+        bytes: 0,
+        errors: 0,
+        warnings: 0,
+        timed: 0,
+        leveled: 0,
+        search: "",
+        steps: [],
+        cursor: 0,
+        top: 0,
+        following: true,
+        ended: false,
+        wrap: false,
+        raw: false,
+        opened: .None,
+        opened_top: 0,
+    }
+}
+
+/// Starts on another pod's log. How it is shown is kept, what it holds is not.
+pub fn LogView.open(mut log: LogView, move name: id.ObjectName) {
+    let next = LogView.new()
+    next.session = log.session + 1
+    next.name = .Some(move name)
+    next.wrap = log.wrap
+    next.raw = log.raw
+    log = move next
+}
+
+/// Goes to another container or run of the same pod. What was searched for
+/// stays, to be found there too.
+pub fn LogView.turn_to(mut log: LogView, container: Option<id.ContainerName>, run: Run) {
+    let next = LogView.new()
+    next.session = log.session + 1
+    next.name = log.name.clone()
+    next.container = container.clone()
+    next.run = run
+    next.roster = log.roster.clone()
+    next.search = log.search.clone()
+    next.steps = log.steps.clone()
+    next.wrap = log.wrap
+    next.raw = log.raw
+    log = move next
+}
+
+/// Takes the pod's containers, which also tells which one is on screen.
+pub fn LogView.learn(mut log: LogView, move roster: Roster) {
+    if roster is .Known { found } {
+        if log.container is .None { log.container = found.usual.clone() }
+    }
+    log.roster = move roster
+}
+
+pub fn LogView.close(mut log: LogView) {
+    let next = LogView.new()
+    next.session = log.session
+    next.wrap = log.wrap
+    next.raw = log.raw
+    log = move next
+}
+
+pub fn LogView.entry_at(log: LogView, position: u64) -> Option<LogEntry> {
+    match log.shown.get(position) {
+        .Some(number) => match log.entries.get(number - log.first) {
+            .Some(entry) => .Some(entry.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Whether `word` is in `text`, whatever the case of its Latin letters.
+priv fn contains_word(text: str, word: str) -> bool {
+    let hay: [u8] = text
+    let needle: [u8] = word
+    if needle.len() == 0 { return true }
+    if needle.len() > hay.len() { return false }
+    let start = lowered(needle[0])
+    for i in 0..hay.len() - needle.len() + 1 {
+        if lowered(hay[i]) != start { continue }
+        let same: u64 = 1
+        while same < needle.len() && lowered(hay[i + same]) == lowered(needle[same]) { same += 1 }
+        if same == needle.len() { return true }
+    }
+    false
+}
+
+priv fn entry_passes(entry: LogEntry, words: Vec<str>, steps: Vec<LogStep>) -> bool {
+    let asked = false
+    let met = false
+    for step in steps {
+        if step is .OfLevel { level } {
+            asked = true
+            if entry.level == level { met = true }
+        }
+    }
+    if asked && !met { return false }
+    for word in words {
+        if contains_word(entry.text, word) { continue }
+        let found = for line in entry.more {
+            if contains_word(line, word) { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn drop_oldest(mut log: LogView) {
+    if log.entries.pop_front() is .Some(entry) {
+        log.lines -= 1 + entry.more.len()
+        log.bytes -= entry.text.len()
+        for line in entry.more {
+            log.bytes -= line.len()
+        }
+        if entry.level == Level.Error { log.errors -= 1 }
+        if entry.level == Level.Warning { log.warnings -= 1 }
+        if entry.level != Level.Unmarked { log.leveled -= 1 }
+        if entry.timed { log.timed -= 1 }
+        let was_shown = match log.shown.front() {
+            .Some(number) => number == log.first,
+            .None => false,
+        }
+        if was_shown {
+            let _ = log.shown.pop_front()
+            // A paused view stays on the same entries.
+            log.cursor = std.u64.saturating_sub(log.cursor, 1)
+            log.top = std.u64.saturating_sub(log.top, 1)
+        }
+        log.first += 1
+    }
+}
+
+priv fn add_line(mut log: LogView, line: str, words: Vec<str>) {
+    log.lines += 1
+    log.bytes += line.len()
+    let joins = match log.entries.back() {
+        .Some(last) => last.more.len() < MAX_FOLDED && continues(line, last.level),
+        .None => false,
+    }
+    let entry = if joins {
+        match log.entries.pop_back() {
+            .Some(last) => {
+                last.more.push(line.clone())
+                last
+            }
+            .None => return,
+        }
+    } else {
+        let read = read_log(line)
+        if read.level == Level.Error { log.errors += 1 }
+        if read.level == Level.Warning { log.warnings += 1 }
+        if read.level != Level.Unmarked { log.leveled += 1 }
+        if !read.time.is_empty() { log.timed += 1 }
+        LogEntry { text: line.clone(), more: [], level: read.level, timed: !read.time.is_empty() }
+    }
+    let number = log.first + log.entries.len()
+    let already = match log.shown.back() {
+        .Some(last) => last == number,
+        .None => false,
+    }
+    if !already && entry_passes(entry, words, log.steps) { log.shown.push_back(number) }
+    log.entries.push_back(move entry)
+    while log.entries.len() > 1 && (log.lines > MAX_LOG_LINES || log.bytes > MAX_LOG_BYTES) { drop_oldest(mut log) }
+}
+
+priv fn last_position(log: LogView) -> u64 { std.u64.saturating_sub(log.shown.len(), 1) }
+
+pub fn LogView.add(mut log: LogView, lines: Vec<str>) {
+    let words = search_words(log.search)
+    for line in lines {
+        add_line(mut log, line, words)
+    }
+    if log.following { log.cursor = last_position(log) }
+}
+
+/// Finds the matching entries again, staying on the same one or the next.
+priv fn narrow_again(mut log: LogView) {
+    let here: u64 = match log.shown.get(log.cursor) {
+        .Some(number) => number.to_owned(),
+        .None => log.first,
+    }
+    let words = search_words(log.search)
+    log.shown.clear()
+    let cursor: Option<u64> = .None
+    for i in 0..log.entries.len() {
+        if log.entries.get(i) is .Some(entry) {
+            if entry_passes(entry, words, log.steps) {
+                if cursor is .None && log.first + i >= here { cursor = .Some(log.shown.len()) }
+                log.shown.push_back(log.first + i)
+            }
+        }
+    }
+    log.cursor = if log.following { last_position(log) } else { cursor ?? last_position(log) }
+}
+
+pub fn LogView.set_search(mut log: LogView, text: str) {
+    log.search = text.clone()
+    log.steps.retain { old => old != LogStep.Search }
+    if !text.trim().is_empty() { log.steps.push(.Search) }
+    narrow_again(mut log)
+}
+
+pub fn LogView.has_level(log: LogView, level: Level) -> bool { log.steps.contains(LogStep.OfLevel { level }) }
+
+pub fn LogView.toggle_level(mut log: LogView, level: Level) {
+    let step: LogStep = .OfLevel { level }
+    if log.has_level(level) {
+        log.steps.retain { old => old != step }
+    } else {
+        log.steps.push(step)
+    }
+    narrow_again(mut log)
+}
+
+/// Takes away the newest narrowing. False when everything is already shown.
+pub fn LogView.undo_last(mut log: LogView) -> bool {
+    if log.steps.is_empty() { return false }
+    let last = log.steps[log.steps.len() - 1]
+    match last {
+        .Search => log.set_search(""),
+        .OfLevel { level } => log.toggle_level(level),
+    }
+    true
+}
+
+pub fn LogView.move_to(mut log: LogView, position: u64) {
+    log.following = false
+    log.cursor = std.num.min(position, last_position(log))
+}
+
+pub fn LogView.move_up(mut log: LogView, by: u64) {
+    log.move_to(std.u64.saturating_sub(log.cursor, by))
+}
+
+/// Going on past the end follows again.
+pub fn LogView.move_down(mut log: LogView, by: u64) {
+    if log.cursor + by > last_position(log) { log.follow() } else { log.move_to(log.cursor + by) }
+}
+
+pub fn LogView.follow(mut log: LogView) {
+    log.following = true
+    log.cursor = last_position(log)
+}

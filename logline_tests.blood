@@ -1,0 +1,98 @@
+namespace flow
+
+/// `time|level|message|name=value ...`
+priv fn read(text: str) -> str {
+    let r = read_log(text)
+    let fields: Vec<str> = []
+    for field in r.fields {
+        fields.push("${field.name}=${field.value}")
+    }
+    "${r.time}|${level_word(r.level)}|${r.message}|${std.text.join(fields, " ")}"
+}
+
+test "json logs give time, level, message and the rest" {
+    assert read(r#"{"level":"info","ts":"2026-12-24T01:00:18.267Z","msg":"request completed","status":200,"path":"/v1"}"#) == "01:00:18|info|request completed|status=200 path=/v1"
+    assert read(r#"{"timestamp":"2026-12-24T01:00:18Z","severity":"ERROR","message":"payment failed","order":4,"error":{"code":502}}"#) == "01:00:18|ERROR|payment failed|error={\"code\":502} order=4"
+}
+
+test "json logs may count levels and seconds" {
+    assert read(r#"{"level":50,"time":1766538018267,"msg":"boom"}"#) == "01:00:18|ERROR|boom|"
+    assert read(r#"{"level":30,"time":1766538018,"msg":"ok"}"#) == "01:00:18|info|ok|"
+    assert read(r#"{"level":"warn","ts":1766538018.267,"msg":"hm"}"#) == "01:00:18|warn|hm|"
+}
+
+test "json without a message still shows its fields" {
+    assert read(r#"{"a":1,"b":"x"}"#) == "|||a=1 b=x"
+    assert read("{not json") == "||{not json|"
+    assert read("[1,2]") == "||[1,2]|"
+    assert read("{}") == "||{}|"
+}
+
+test "absurd numbers in json are harmless, and stay visible" {
+    for number in ["99999999999999999999999", "1e300", "-5", "18446744073709551615", "null"] {
+        let r = read_log("{\"ts\":$number,\"level\":$number,\"msg\":\"x\"}")
+        assert r.message == "x" && r.level == Level.Unmarked
+        assert r.fields.len() >= 1
+    }
+}
+
+test "a json line that was cut still tells its level" {
+    assert read_log(r#"{"severity":"ERROR","message":"x","stack":"aaa [cut]"#).level == Level.Error
+}
+
+test "key=value logs are read like json" {
+    assert read(r#"time="2026-12-24T01:00:19.617Z" level=warning msg="slow query" table=orders elapsed=1.8s"#) == "01:00:19|warn|slow query|table=orders elapsed=1.8s"
+    assert read(r#"level=info msg="said \"hi\"" n=1"#) == "|info|said \"hi\"|n=1"
+    assert read("retries=3 is too many") == "||retries=3 is too many|"
+    assert read("level=info msg=\"never closed") == "|info|never closed|"
+}
+
+test "kubernetes logs carry the level in their first letter" {
+    assert read("E1224 01:05:12.123456       1 controller.go:114] Sync failed count=4") == "01:05:12|ERROR|Sync failed count=4|at=controller.go:114"
+    assert read("I1224 is not one") == "||I1224 is not one|"
+}
+
+test "plain logs give up their time and level" {
+    assert read("2026-12-24T01:00:20.092Z ERROR [main] Handler : Failed") == "01:00:20|ERROR|[main] Handler : Failed|"
+    assert read("2026-12-24 01:00:20,092 [main] WARN Handler - slow") == "01:00:20|warn|[main] WARN Handler - slow|"
+    assert read("[2026-12-24 01:00:20] [error] bad thing") == "01:00:20|ERROR|bad thing|"
+    assert read("01:00:20 INFO: ready") == "01:00:20|info|ready|"
+    assert read("ERROR something broke") == "|ERROR|something broke|"
+    assert read("panic: nil map") == "|ERROR|panic: nil map|"
+}
+
+test "a word in a sentence is not a level" {
+    assert read("no error found in info desk") == "||no error found in info desk|"
+    assert read("Error handling is enabled") == "||Error handling is enabled|"
+    assert read("") == "|||"
+}
+
+test "an access log keeps its text" {
+    let line = "10.2.3.4 - - [24/Dec/2026:01:02:03 +0000] \"GET /healthz HTTP/1.1\" 200 2"
+    assert read(line) == "||$line|"
+}
+
+test "text in other alphabets is read without harm" {
+    assert read("2026-12-24T01:00:20Z ERROR żółć 日本語 🎉") == "01:00:20|ERROR|żółć 日本語 🎉|"
+    assert read("żółć=1 日本=2") == "||żółć=1 日本=2|"
+    assert read("é") == "||é|"
+}
+
+test "stack traces continue the entry before them" {
+    assert continues("    at com.wolt.Handler.load(Handler.java:88)", .Unmarked)
+    assert continues("Caused by: java.io.IOException: x", .Unmarked)
+    assert continues("}", .Unmarked)
+    assert continues("", .Unmarked)
+    assert continues("java.lang.IllegalStateException: timed out", .Error)
+    assert continues("ValueError: bad", .Error)
+    assert continues("Traceback (most recent call last):", .Error)
+    assert continues("goroutine 1 [running]:", .Error)
+    assert continues("main.main()", .Error)
+}
+
+test "ordinary lines start an entry of their own" {
+    assert !continues("java.lang.IllegalStateException: timed out", .Info)
+    assert !continues("Error: cannot connect", .Error)
+    assert !continues("listening on :8080", .Error)
+    assert !continues("{\"a\":1}", .Error)
+}

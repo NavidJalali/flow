@@ -1,0 +1,251 @@
+/// Runs kubectl for the UI, on its own thread.
+namespace flow
+
+/// The program to run: `kubectl` unless the user points elsewhere.
+pub struct Kubectl {
+    program: str
+}
+
+struct KubectlError {
+    message: str
+}
+
+/// How long a listing stays on screen before it is fetched again.
+const REFRESH_NS: u64 = 2_000_000_000
+
+/// Bounds a call whose credential helper hangs; API requests give up sooner.
+const CALL_LIMIT_NS: u64 = 20_000_000_000
+
+/// kubectl prints retries first and the reason last.
+priv fn last_line(text: str) -> str {
+    let last = ""
+    for line in text.lines() {
+        if !line.trim().is_empty() { last = line.trim() }
+    }
+    last
+}
+
+/// Runs kubectl once, whether or not it succeeds. The child's stdin is not the
+/// terminal, so a login helper cannot prompt behind the UI.
+priv fn run_kubectl(kubectl: Kubectl, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { KubectlError } {
+    let command = std.sys.command(kubectl.program)
+    command.args = move args
+    command.timeout_ns = CALL_LIMIT_NS
+    try { std.sys.Process.run_status(command)? } catch {
+        std.sys.IoError { kind, path: _ } => {
+            let reason = match kind {
+                .NotFound => "not found",
+                .TimedOut => "timed out",
+                _ => "could not be run",
+            }
+            fail KubectlError { message: "${kubectl.program}: $reason" }
+        }
+    }
+}
+
+priv fn failure_text(kubectl: Kubectl, stderr: str) -> str {
+    let message = last_line(stderr)
+    if message.is_empty() { "${kubectl.program} failed" } else { message }
+}
+
+/// Runs kubectl once and returns what it printed.
+priv fn capture(kubectl: Kubectl, move args: Vec<str>) -> str needs { std.sys.Process } fails { KubectlError } {
+    let output = run_kubectl(kubectl, move args)?
+    if output.status is .Code(0) { return output.stdout.clone() }
+    fail KubectlError { message: failure_text(kubectl, output.stderr) }
+}
+
+priv fn owned(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn current_context(kubectl: Kubectl) -> id.ContextName needs { std.sys.Process } fails { KubectlError, std.Malformed } {
+    let text = capture(kubectl, owned(["config", "current-context"]))?
+    id.ContextName.parse(text.trim())?
+}
+
+priv fn open_place(kubectl: Kubectl, context: Option<id.ContextName>) -> Place needs { std.sys.Process } fails { KubectlError, std.Malformed } {
+    let chosen = match context {
+        .Some(name) => name.clone(),
+        .None => current_context(kubectl)?,
+    }
+    let printed = capture(kubectl, default_namespace_args(chosen))?
+    let ns = if printed.trim().is_empty() { "default" } else { printed.trim() }
+    Place { context: chosen, ns: id.Namespace.parse(ns)? }
+}
+
+priv fn open(kubectl: Kubectl, context: Option<id.ContextName>) -> Msg needs { std.sys.Process } {
+    try { Msg.Opened { place: open_place(kubectl, context)? } } catch {
+        KubectlError { message } => .Failed { error: message },
+        std.Malformed { .. } => .Failed { error: "The kubeconfig has no usable current context. Press c to pick one." },
+    }
+}
+
+/// The kubeconfig's contexts, as a table like any other.
+priv fn context_table(kubectl: Kubectl) -> Table needs { std.sys.Process } fails { KubectlError } {
+    let printed = capture(kubectl, owned(["config", "get-contexts", "-o", "name"]))?
+    let table = Table { columns: owned(["NAME"]), rows: [] }
+    for line in lines_of(printed, "") {
+        let cells: Vec<str> = []
+        cells.push(line.clone())
+        table.rows.push(Row { cells })
+    }
+    table
+}
+
+/// Two calls: the workload's selector, then the pods it matches.
+priv fn owned_pods(kubectl: Kubectl, place: Place, workload: Workload, name: id.ObjectName) -> Table needs { std.sys.Process } fails { KubectlError } {
+    let json = capture(kubectl, selector_args(place, workload, name))?
+    let selector = try { label_selector(json)? } catch {
+        std.Malformed { .. } => fail KubectlError { message: "${name.as_str()} has no pod selector" },
+    }
+    parse_table(capture(kubectl, owned_pods_args(place, selector))?)
+}
+
+priv fn list_rows(kubectl: Kubectl, move listing: Listing) -> Msg needs { std.sys.Process } {
+    try {
+        let table = match listing {
+            .Contexts => context_table(kubectl)?,
+            .Cluster { target } => match target.resource {
+                .PodsOf { workload, name } => owned_pods(kubectl, target.place, workload, name)?,
+                _ => parse_table(capture(kubectl, rows_args(target))?),
+            },
+        }
+        Msg.Rows { listing: listing.clone(), table }
+    } catch {
+        KubectlError { message } => .RowsFailed { listing: listing.clone(), error: message },
+    }
+}
+
+/// A failure is shown in place of the manifest, where the user is looking.
+priv fn manifest(kubectl: Kubectl, move target: Target, move name: id.ObjectName) -> Msg needs { std.sys.Process } {
+    let text = try { capture(kubectl, yaml_args(target, name))? } catch {
+        KubectlError { message } => message,
+    }
+    .Yaml { target: move target, name: move name, text }
+}
+
+priv fn description(kubectl: Kubectl, move target: Target, move name: id.ObjectName) -> Msg needs { std.sys.Process } {
+    try {
+        let text = capture(kubectl, describe_args(target, name))?
+        Msg.Described { target: target.clone(), name: name.clone(), text }
+    } catch {
+        KubectlError { message } => .DescribeFailed { target: target.clone(), name: name.clone(), error: message },
+    }
+}
+
+priv fn pod_containers(kubectl: Kubectl, move place: Place, move name: id.ObjectName) -> Msg needs { std.sys.Process } {
+    let roster = try {
+        let found = parse_containers(capture(kubectl, containers_args(place, name))?)
+        if found.all.is_empty() { fail KubectlError { message: "kubectl named none" } }
+        Roster.Known { found }
+    } catch {
+        KubectlError { message } => .Failed { error: message },
+    }
+    .Containers { place: move place, name: move name, roster }
+}
+
+priv fn pod_owner(kubectl: Kubectl, move place: Place, move name: id.ObjectName) -> Msg needs { std.sys.Process } {
+    let owner = try { parse_owner(capture(kubectl, owner_args(place, name))?) } catch {
+        KubectlError { .. } => Owner.Unknown,
+    }
+    .Owner { place: move place, name: move name, owner }
+}
+
+priv fn change(kubectl: Kubectl, move args: Vec<str>, done: str) -> Msg needs { std.sys.Process } {
+    try {
+        let _ = capture(kubectl, move args)?
+        Msg.Done { note: done.clone() }
+    } catch {
+        KubectlError { message } => .ChangeFailed { error: message },
+    }
+}
+
+/// Carries out one request.
+pub fn perform(kubectl: Kubectl, move req: Request) -> Msg needs { std.sys.Process } {
+    match move req {
+        .Open { context } => open(kubectl, context),
+        .Rows { listing } => list_rows(kubectl, move listing),
+        .Pause => .Paused,
+        .Yaml { target, name } => manifest(kubectl, move target, move name),
+        .Describe { target, name } => description(kubectl, move target, move name),
+        .Containers { place, name } => pod_containers(kubectl, move place, move name),
+        .Owner { place, name } => pod_owner(kubectl, move place, move name),
+        .DeletePod { place, name } => change(kubectl, delete_pod_args(place, name), "Deleted ${name.as_str()}"),
+        .Restart { place, workload, name } =>
+            change(kubectl, restart_args(place, workload, name), "Restarting ${name.as_str()}"),
+        .Scale { place, workload, name, replicas } =>
+            change(kubectl, scale_args(place, workload, name, replicas), "Scaling ${name.as_str()} to $replicas"),
+    }
+}
+
+/// Keeps only the newest of the queued listings, so that switching tabs quickly
+/// does not wait for screens nobody will see. Actions are all kept, in order.
+pub fn skip_superseded(move queue: Vec<Request>) -> Vec<Request> {
+    let newest: u64 = 0
+    for i in 0..queue.len() {
+        if queue[i] is .Rows { .. } { newest = i }
+    }
+    let kept: Vec<Request> = []
+    for i in 0..queue.len() {
+        if queue[i] is .Rows { .. } && i != newest { continue }
+        kept.push(queue[i].clone())
+    }
+    kept
+}
+
+priv fn changes_cluster(request: Request) -> bool {
+    request is .DeletePod { .. } || request is .Restart { .. } || request is .Scale { .. }
+}
+
+priv fn deliver(results: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg) needs { terminal.TermWakeSys } {
+    // A closed channel means the UI has quit, and there is no one left to tell.
+    let _ = results.send(move msg)
+    let _ = waker.wake()
+}
+
+/// Serves requests until the channel closes, and re-lists what is on screen
+/// whenever it has been idle for a while.
+pub fn work(
+    kubectl: Kubectl,
+    requests: std.sync.Channel<Request>,
+    results: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Process, terminal.TermWakeSys } {
+    let watched: Option<Listing> = .None
+    loop {
+        let queue: Vec<Request> = []
+        match requests.recv_timeout(REFRESH_NS) {
+            .Ok(first) => {
+                queue.push(first.clone())
+                loop {
+                    match requests.try_recv() {
+                        .Ok(next) => queue.push(next.clone()),
+                        .Err(_) => break,
+                    }
+                }
+            }
+            .Err(.Timeout) => {
+                if watched is .Some(listing) { queue.push(.Rows { listing: listing.clone() }) }
+            }
+            .Err(.Closed) => break,
+        }
+        let batch = skip_superseded(move queue)
+        for request in batch {
+            if requests.is_closed() && !changes_cluster(request) { continue }
+            if request is .Rows { listing } { watched = .Some(listing.clone()) }
+            if request is .Open { .. } || request is .Pause { watched = .None }
+            deliver(results, waker, perform(kubectl, request.clone()))
+            // Show the effect of a change without waiting for the next refresh.
+            if changes_cluster(request) && !requests.is_closed() {
+                if watched is .Some(listing) {
+                    deliver(results, waker, perform(kubectl, .Rows { listing: listing.clone() }))
+                }
+            }
+        }
+    }
+}

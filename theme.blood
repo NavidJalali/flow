@@ -1,0 +1,242 @@
+/// The themes: well-known palettes, by what flow uses each colour for. A few
+/// colours are a little lighter or darker than the original, where it could not
+/// be read on the selected row.
+namespace flow
+
+@derive(std.Eq, Copy)
+pub enum Look {
+    Blood
+    TokyoNightStorm
+    TokyoNight
+    GruvboxDark
+    Cobalt2
+    Palenight
+    Dracula
+    CatppuccinMocha
+    Nord
+    OneDark
+    Monokai
+    RosePine
+    Kanagawa
+    Everforest
+    SolarizedDark
+    GruvboxLight
+    SolarizedLight
+    CatppuccinLatte
+}
+
+/// Colours as `0xRRGGBB`.
+@derive(Copy)
+pub struct Palette {
+    light: bool
+    base: u32
+    raised: u32
+    overlay: u32
+    selected: u32
+    text: u32
+    title: u32
+    quiet: u32
+    faint: u32
+    accent: u32
+    link: u32
+    ok: u32
+    warn: u32
+    danger: u32
+    border: u32
+}
+
+pub fn Look.all() -> Vec<Look> {
+    [
+        .Blood,
+        .TokyoNightStorm,
+        .TokyoNight,
+        .GruvboxDark,
+        .Cobalt2,
+        .Palenight,
+        .Dracula,
+        .CatppuccinMocha,
+        .Nord,
+        .OneDark,
+        .Monokai,
+        .RosePine,
+        .Kanagawa,
+        .Everforest,
+        .SolarizedDark,
+        .GruvboxLight,
+        .SolarizedLight,
+        .CatppuccinLatte,
+    ]
+}
+
+pub fn Look.title(look: Look) -> str {
+    match look {
+        .Blood => "Blood",
+        .TokyoNightStorm => "Tokyo Night Storm",
+        .TokyoNight => "Tokyo Night",
+        .GruvboxDark => "Gruvbox Dark",
+        .Cobalt2 => "Cobalt2",
+        .Palenight => "Palenight",
+        .Dracula => "Dracula",
+        .CatppuccinMocha => "Catppuccin Mocha",
+        .Nord => "Nord",
+        .OneDark => "One Dark",
+        .Monokai => "Monokai",
+        .RosePine => "Rosé Pine",
+        .Kanagawa => "Kanagawa",
+        .Everforest => "Everforest",
+        .SolarizedDark => "Solarized Dark",
+        .GruvboxLight => "Gruvbox Light",
+        .SolarizedLight => "Solarized Light",
+        .CatppuccinLatte => "Catppuccin Latte",
+    }
+}
+
+/// The theme with this title, as it is saved between runs.
+pub fn Look.named(title: str) -> Option<Look> {
+    for look in Look.all() {
+        if look.title() == title.trim() { return .Some(look) }
+    }
+    .None
+}
+
+pub fn Look.palette(look: Look) -> Palette {
+    match look {
+        .Blood => Palette {
+            light: false,
+            base: 0x0b0708, raised: 0x170b0e, overlay: 0x170b0e, selected: 0x4a0f1a,
+            text: 0xd6c7c3, title: 0xf5e9e6, quiet: 0xa08a87, faint: 0x6b5252,
+            accent: 0xe0445a, link: 0xe8a090, ok: 0x9bb57f, warn: 0xe8a13c, danger: 0xff6a4d, border: 0x5a1c26,
+        },
+        .TokyoNightStorm => Palette {
+            light: false,
+            base: 0x24283b, raised: 0x1f2335, overlay: 0x1f2335, selected: 0x2e3c64,
+            text: 0xa9b1d6, title: 0xc0caf5, quiet: 0x737aa2, faint: 0x565f89,
+            accent: 0x7aa2f7, link: 0x7dcfff, ok: 0x9ece6a, warn: 0xe0af68, danger: 0xf7768e, border: 0x3b4261,
+        },
+        .TokyoNight => Palette {
+            light: false,
+            base: 0x1a1b26, raised: 0x16161e, overlay: 0x16161e, selected: 0x283457,
+            text: 0xa9b1d6, title: 0xc0caf5, quiet: 0x737aa2, faint: 0x565f89,
+            accent: 0x7aa2f7, link: 0x7dcfff, ok: 0x9ece6a, warn: 0xe0af68, danger: 0xf7768e, border: 0x3b4261,
+        },
+        .GruvboxDark => Palette {
+            light: false,
+            base: 0x282828, raised: 0x1d2021, overlay: 0x1d2021, selected: 0x504945,
+            text: 0xd5c4a1, title: 0xebdbb2, quiet: 0xa89984, faint: 0x7c6f64,
+            accent: 0xfe8019, link: 0x83a598, ok: 0xb8bb26, warn: 0xfabd2f, danger: 0xfb4934, border: 0x665c54,
+        },
+        .Cobalt2 => Palette {
+            light: false,
+            base: 0x193549, raised: 0x15232d, overlay: 0x15232d, selected: 0x1f4662,
+            text: 0xc5d8e8, title: 0xffffff, quiet: 0x8aa9c0, faint: 0x5c7f9b,
+            accent: 0xffc600, link: 0x9effff, ok: 0x3ad900, warn: 0xff8a3c, danger: 0xff628c, border: 0x234e6d,
+        },
+        .Palenight => Palette {
+            light: false,
+            base: 0x292d3e, raised: 0x1f2233, overlay: 0x1f2233, selected: 0x444267,
+            text: 0xa6accd, title: 0xeeffff, quiet: 0x8a91b4, faint: 0x676e95,
+            accent: 0xc792ea, link: 0x89ddff, ok: 0xc3e88d, warn: 0xffcb6b, danger: 0xff5370, border: 0x4e5579,
+        },
+        .Dracula => Palette {
+            light: false,
+            base: 0x282a36, raised: 0x21222c, overlay: 0x21222c, selected: 0x44475a,
+            text: 0xe2e2dc, title: 0xf8f8f2, quiet: 0x97a1c9, faint: 0x6272a4,
+            accent: 0xbd93f9, link: 0x8be9fd, ok: 0x50fa7b, warn: 0xffb86c, danger: 0xff5555, border: 0x6272a4,
+        },
+        .CatppuccinMocha => Palette {
+            light: false,
+            base: 0x1e1e2e, raised: 0x181825, overlay: 0x181825, selected: 0x45475a,
+            text: 0xbac2de, title: 0xcdd6f4, quiet: 0x9399b2, faint: 0x6c7086,
+            accent: 0xcba6f7, link: 0x89dceb, ok: 0xa6e3a1, warn: 0xf9e2af, danger: 0xf38ba8, border: 0x585b70,
+        },
+        .Nord => Palette {
+            light: false,
+            base: 0x2e3440, raised: 0x272c36, overlay: 0x272c36, selected: 0x434c5e,
+            text: 0xd8dee9, title: 0xeceff4, quiet: 0x9aa5b8, faint: 0x6b7994,
+            accent: 0x88c0d0, link: 0x8fbcbb, ok: 0xa3be8c, warn: 0xebcb8b, danger: 0xd57780, border: 0x4c566a,
+        },
+        .OneDark => Palette {
+            light: false,
+            base: 0x282c34, raised: 0x21252b, overlay: 0x21252b, selected: 0x3e4451,
+            text: 0xabb2bf, title: 0xd7dae0, quiet: 0x848b98, faint: 0x5c6370,
+            accent: 0x61afef, link: 0x56b6c2, ok: 0x98c379, warn: 0xe5c07b, danger: 0xe06c75, border: 0x4b5263,
+        },
+        .Monokai => Palette {
+            light: false,
+            base: 0x272822, raised: 0x1e1f1c, overlay: 0x1e1f1c, selected: 0x49483e,
+            text: 0xcfcfc2, title: 0xf8f8f2, quiet: 0xa59f85, faint: 0x75715e,
+            accent: 0x66d9ef, link: 0xae81ff, ok: 0xa6e22e, warn: 0xfd971f, danger: 0xff5c95, border: 0x49483e,
+        },
+        .RosePine => Palette {
+            light: false,
+            base: 0x191724, raised: 0x1f1d2e, overlay: 0x1f1d2e, selected: 0x403d52,
+            text: 0xc8c5e0, title: 0xe0def4, quiet: 0x908caa, faint: 0x6e6a86,
+            accent: 0xc4a7e7, link: 0x9ccfd8, ok: 0x95b1ac, warn: 0xf6c177, danger: 0xeb6f92, border: 0x524f67,
+        },
+        .Kanagawa => Palette {
+            light: false,
+            base: 0x1f1f28, raised: 0x16161d, overlay: 0x16161d, selected: 0x2d4f67,
+            text: 0xc8c093, title: 0xdcd7ba, quiet: 0x938aa9, faint: 0x727169,
+            accent: 0x7e9cd8, link: 0x7fb4ca, ok: 0x98bb6c, warn: 0xff9e3b, danger: 0xff5d62, border: 0x54546d,
+        },
+        .Everforest => Palette {
+            light: false,
+            base: 0x2d353b, raised: 0x232a2e, overlay: 0x232a2e, selected: 0x475258,
+            text: 0xd3c6aa, title: 0xe6dcc3, quiet: 0x9da9a0, faint: 0x7a8478,
+            accent: 0x7fbbb3, link: 0x83c092, ok: 0xa7c080, warn: 0xdfb55f, danger: 0xe67e80, border: 0x56635f,
+        },
+        .SolarizedDark => Palette {
+            light: false,
+            base: 0x002b36, raised: 0x073642, overlay: 0x073642, selected: 0x0f4b5a,
+            text: 0x93a1a1, title: 0xeee8d5, quiet: 0x839496, faint: 0x586e75,
+            accent: 0x4aa3e0, link: 0x35b5aa, ok: 0x9db31a, warn: 0xd0a215, danger: 0xf0625d, border: 0x586e75,
+        },
+        .GruvboxLight => Palette {
+            light: true,
+            base: 0xfbf1c7, raised: 0xebdbb2, overlay: 0xf2e5bc, selected: 0xd5c4a1,
+            text: 0x3c3836, title: 0x282828, quiet: 0x665c54, faint: 0x928374,
+            accent: 0x8f3f71, link: 0x076678, ok: 0x5f5b0a, warn: 0xa85a00, danger: 0x9d0006, border: 0xbdae93,
+        },
+        .SolarizedLight => Palette {
+            light: true,
+            base: 0xfdf6e3, raised: 0xeee8d5, overlay: 0xeee8d5, selected: 0xddd6c1,
+            text: 0x4d626a, title: 0x073642, quiet: 0x5b7078, faint: 0x93a1a1,
+            accent: 0x1f6fa8, link: 0x1a746d, ok: 0x5c6a00, warn: 0xa85200, danger: 0xbf2622, border: 0x93a1a1,
+        },
+        .CatppuccinLatte => Palette {
+            light: true,
+            base: 0xeff1f5, raised: 0xe6e9ef, overlay: 0xe6e9ef, selected: 0xccd0da,
+            text: 0x4c4f69, title: 0x303349, quiet: 0x5f6278, faint: 0x9ca0b0,
+            accent: 0x8839ef, link: 0x04708a, ok: 0x2f7d20, warn: 0x8f5a00, danger: 0xd20f39, border: 0xacb0be,
+        },
+    }
+}
+
+priv fn ink(hex: u32) -> tui.InkPen { tui.InkPen { foreground: tui.Color.hex(hex) } }
+
+/// The colours to draw with. A terminal with 16 colours or none cannot show
+/// these palettes, and keeps `given`, which was made for it.
+pub fn themed(given: tui.Theme, look: Look) -> tui.Theme {
+    if given.depth == terminal.ColorDepth.C16 || given.depth == terminal.ColorDepth.Mono { return given.clone() }
+    let p = look.palette()
+    tui.Theme {
+        sunken: tui.Color.hex(p.raised),
+        base: tui.Color.hex(p.base),
+        raised: tui.Color.hex(p.raised),
+        overlay: tui.Color.hex(p.overlay),
+        selected: tui.Color.hex(p.selected),
+        text: ink(p.text),
+        title: ink(p.title),
+        quiet: ink(p.quiet),
+        faint: ink(p.faint),
+        accent: ink(p.accent),
+        link: ink(p.link),
+        ok: ink(p.ok),
+        warn: ink(p.warn),
+        danger: ink(p.danger),
+        border: tui.Color.hex(p.border),
+        border_focus: tui.Color.hex(p.accent),
+        depth: given.depth,
+        mode: if p.light { .Light } else { .Dark },
+    }
+}

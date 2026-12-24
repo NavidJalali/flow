@@ -1,0 +1,238 @@
+namespace flow
+
+priv const FOUR: str = "D\tproxy\nC\tapp\nC\tproxy\nI\tmigrate\t\nI\tmesh\tAlways\nE\tdebugger-x\n"
+
+priv fn roster_words(found: PodContainers) -> str {
+    let out: Vec<str> = []
+    for each in found.all {
+        out.push("${each.name.as_str()}:${each.kind.word()}")
+    }
+    std.text.join(out, " ")
+}
+
+test "containers of every kind are read, with the one kubectl would pick" {
+    let found = parse_containers(FOUR)
+    assert roster_words(found) == "app: proxy: migrate:init mesh:sidecar debugger-x:debug"
+    if found.usual is .Some(usual) { assert usual.as_str() == "proxy" } else { assert false }
+}
+
+test "without a wish of the pod's own, kubectl picks the first container" {
+    for wish in ["D\t\n", "D\tgone\n", ""] {
+        let found = parse_containers("${wish}C\tapp\nC\tproxy\nI\tmigrate\t\n")
+        if found.usual is .Some(usual) { assert usual.as_str() == "app" } else { assert false }
+    }
+}
+
+test "names that cannot be asked for are left out" {
+    assert roster_words(parse_containers("C\t--follow\nC\t\nC\napp\n\nC\tapp\n")) == "app:"
+    assert parse_containers("nonsense").usual is .None
+}
+
+test "asks only for names, never for what a container holds" {
+    let args = std.text.join(containers_args(shop()?, id.ObjectName.parse("api-1")?), " ")
+    assert args.starts_with("--context c1 --request-timeout=15s -n shop get pods api-1 -o jsonpath={")
+    assert !args.contains("env")
+}
+
+priv fn containers_arrive(mut s: State, name: str, text: str) fails { std.Malformed } {
+    apply(mut s, .Containers { place: place_of("c1", "shop")?, name: object(name)?, roster: .Known { found: parse_containers(text) } })
+}
+
+/// In the log of `api`, with everything asked for so far taken away.
+priv fn in_log_of(containers: str) -> State fails { std.Malformed } {
+    let s = in_logs()?
+    containers_arrive(mut s, "api", containers)?
+    let _ = log_sent(mut s)
+    let _ = sent(mut s)
+    s
+}
+
+priv fn on_screen(s: State) -> str {
+    let name = match s.log.container {
+        .Some(container) => container.as_str(),
+        .None => "?",
+    }
+    if s.log.run == Run.Previous { "$name before" } else { name }
+}
+
+test "the container kubectl picked is known once the pod's containers are" {
+    let s = in_logs()?
+    assert on_screen(s) == "?"
+    containers_arrive(mut s, "api", FOUR)?
+    assert on_screen(s) == "proxy"
+    // The log already streaming is the right one.
+    assert log_sent(mut s) == "follow 1 c1 shop api"
+}
+
+test "c picks a container from a menu that starts on the one on screen" {
+    let s = in_log_of(FOUR)?
+    log_batch(mut s, 0, 5)
+    let _ = press(mut s, 'c')
+    assert open_labels(s) == "app, proxy, migrate, mesh, debugger-x"
+    let _ = press(mut s, terminal.KEY_DOWN)
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.Logs && on_screen(s) == "migrate"
+    assert log_sent(mut s) == "follow 2 c1 shop api migrate"
+    assert s.log.entries.is_empty()
+}
+
+test "lines of the container just left never mix with the new one's" {
+    let s = in_log_of(FOUR)?
+    let old = s.log.session
+    let _ = press(mut s, 'c')
+    type_text(mut s, "app")
+    apply(mut s, .LogLines { session: old, lines: ["while choosing"] })
+    assert s.log.entries.len() == 1
+    let _ = press(mut s, terminal.KEY_ENTER)
+    apply(mut s, .LogLines { session: old, lines: ["late"] })
+    apply(mut s, .NoPreviousRun { session: old })
+    apply(mut s, .LogEnded { session: old })
+    assert on_screen(s) == "app" && s.log.entries.is_empty() && !s.log.ended && !s.log.no_run
+}
+
+test "choosing the container already on screen keeps its log, unless it has ended" {
+    let s = in_log_of(FOUR)?
+    log_batch(mut s, 0, 5)
+    let _ = press(mut s, 'c')
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert log_sent(mut s) == "" && s.log.entries.len() == 5
+    let session = s.log.session
+    apply(mut s, .LogEnded { session })
+    let _ = press(mut s, 'c')
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert log_sent(mut s) == "follow 2 c1 shop api proxy"
+}
+
+test "p goes to the previous run and back" {
+    let s = in_log_of(FOUR)?
+    let _ = press(mut s, 'p')
+    assert on_screen(s) == "proxy before" && log_sent(mut s) == "previous 2 c1 shop api proxy"
+    let _ = press(mut s, 'p')
+    assert on_screen(s) == "proxy" && log_sent(mut s) == "follow 3 c1 shop api proxy"
+}
+
+test "the previous run can be asked for before the containers are known" {
+    let s = in_logs()?
+    let _ = log_sent(mut s)
+    let _ = press(mut s, 'p')
+    assert log_sent(mut s) == "previous 2 c1 shop api"
+    containers_arrive(mut s, "api", FOUR)?
+    assert on_screen(s) == "proxy before"
+}
+
+test "another container starts with its current run" {
+    let s = in_log_of(FOUR)?
+    let _ = press(mut s, 'p')
+    let _ = log_sent(mut s)
+    let _ = press(mut s, 'c')
+    let _ = press(mut s, terminal.KEY_UP)
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert on_screen(s) == "app" && log_sent(mut s) == "follow 3 c1 shop api app"
+}
+
+test "search and levels stay while going between runs and containers of a pod" {
+    let s = in_log_of(FOUR)?
+    let _ = press(mut s, '/')
+    type_text(mut s, "db")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, 'p')
+    let session = s.log.session
+    apply(mut s, .LogLines { session, lines: ["db down", "bye"] })
+    assert s.log.shown.len() == 1
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.Logs && s.log.shown.len() == 2
+}
+
+test "no previous run is remembered for that run only" {
+    let s = in_log_of(FOUR)?
+    let _ = press(mut s, 'p')
+    let session = s.log.session
+    apply(mut s, .NoPreviousRun { session })
+    apply(mut s, .LogEnded { session })
+    assert s.log.no_run && s.log.ended
+    let _ = press(mut s, 'p')
+    assert !s.log.no_run && !s.log.ended
+}
+
+test "c says so when there is nothing to choose from" {
+    let s = in_logs()?
+    let _ = press(mut s, 'c')
+    assert s.mode == Mode.Logs && s.notice is .Hint { .. }
+    containers_arrive(mut s, "api", "D\t\nC\tapp\n")?
+    let _ = press(mut s, 'c')
+    assert s.mode == Mode.Logs && s.notice is .Hint { .. }
+}
+
+test "containers that could not be read are asked for again on c" {
+    let s = in_logs()?
+    let _ = sent(mut s)
+    apply(mut s, .Containers { place: place_of("c1", "shop")?, name: object("api")?, roster: .Failed { error: "no route" } })
+    let _ = press(mut s, 'c')
+    assert sent(mut s) == "containers c1 shop api"
+    assert s.notice is .Problem { text } && text.contains("no route")
+}
+
+test "containers of a pod whose log was left are ignored" {
+    let s = in_logs()?
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    containers_arrive(mut s, "api", FOUR)?
+    assert on_screen(s) == "?"
+    let _ = press(mut s, 'j')
+    let _ = press(mut s, terminal.KEY_ENTER)
+    containers_arrive(mut s, "api", FOUR)?
+    assert on_screen(s) == "?" && s.log.roster is .Asked
+    apply(mut s, .Containers { place: place_of("c2", "shop")?, name: object("db")?, roster: .Known { found: parse_containers(FOUR) } })
+    assert on_screen(s) == "?"
+}
+
+priv fn viewing(containers: str) -> State fails { std.Malformed } {
+    let s = logged(["INFO one", "ERROR two"])?
+    apply(mut s, .Containers { place: place()?, name: id.ObjectName.parse("api-1")?, roster: .Known { found: parse_containers(containers) } })
+    s
+}
+
+test "the container and its run are always on show when there are several" {
+    let s = viewing(FOUR)?
+    let app = drawn(mut s, 80, 20)
+    assert app.row(1).contains("container proxy") && app.row(1).contains("2 entries")
+    assert app.contains("p previous") && app.contains("c container") && app.contains("esc back")
+    let _ = on_key(mut s, 'p', 0)
+    let app = drawn(mut s, 80, 20)
+    assert app.row(0).contains("previous run") && app.row(1).contains("container proxy")
+    assert app.contains("p current") && app.contains("Reading the previous run")
+    let narrow = drawn(mut s, 30, 8)
+    assert narrow.row(0).contains("previous run") && narrow.row(1).contains("proxy")
+    let _ = on_key(mut s, 'c', 0)
+    let app = drawn(mut s, 80, 20)
+    assert app.contains("migrate") && app.contains("init") && app.contains("sidecar")
+}
+
+test "one container adds nothing to the log" {
+    let s = viewing("D\t\nC\tapp\n")?
+    let app = drawn(mut s, 90, 20)
+    assert !app.contains("container") && app.row(1).contains(" 2 entries")
+}
+
+test "no previous run is said plainly" {
+    let s = viewing(FOUR)?
+    let _ = on_key(mut s, 'p', 0)
+    let session = s.log.session
+    apply(mut s, .NoPreviousRun { session })
+    apply(mut s, .LogEnded { session })
+    let app = drawn(mut s, 80, 20)
+    assert app.contains("No previous run of proxy. p shows the current one.")
+}
+
+test "a container that is not known is said to be so" {
+    let s = logged(["one"])?
+    apply(mut s, .Containers { place: place()?, name: id.ObjectName.parse("api-1")?, roster: .Failed { error: "no route" } })
+    assert drawn(mut s, 80, 20).row(1).contains("container not known")
+}
+
+test "a long container name leaves room on any screen" {
+    let s = viewing("C\tthe-longest-container-name-that-anyone-ever-thought-of-using\nC\tb\n")?
+    for size in [(140u16, 30u16), (50u16, 10u16), (24u16, 8u16), (10u16, 3u16), (1u16, 1u16)] {
+        let _ = drawn(mut s, size.0, size.1)
+    }
+    assert drawn(mut s, 50, 10).row(1).contains("2 entries")
+}

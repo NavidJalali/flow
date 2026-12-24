@@ -1,0 +1,135 @@
+namespace flow
+
+priv fn log_of(lines: Vec<str>) -> LogView {
+    let log = LogView.new()
+    log.add(lines)
+    log
+}
+
+priv fn mixed() -> LogView {
+    log_of(["INFO start", "ERROR load failed", "java.io.IOException: gone", "    at a.b(C.java:1)", "Caused by: x.Y", "WARN slow", "plain"])
+}
+
+priv fn texts(log: LogView) -> str {
+    let out: Vec<str> = []
+    for i in 0..log.shown.len() {
+        if log.entry_at(i) is .Some(entry) { out.push(entry.text.clone()) }
+    }
+    std.text.join(out, ", ")
+}
+
+test "a stack trace folds into its error" {
+    let log = mixed()
+    assert texts(log) == "INFO start, ERROR load failed, WARN slow, plain"
+    if log.entry_at(1) is .Some(entry) { assert entry.more.len() == 3 } else { assert false }
+    assert log.errors == 1 && log.warnings == 1
+}
+
+test "a trace that arrives later still joins" {
+    let log = log_of(["ERROR x"])
+    log.add(["    at y"])
+    assert log.entries.len() == 1
+}
+
+test "an indented first line is an entry" {
+    assert log_of(["   banner", "   more"]).entries.len() == 1
+}
+
+test "search looks inside folded lines, in any case, and needs every word" {
+    let log = mixed()
+    log.set_search("ioexception")
+    assert texts(log) == "ERROR load failed"
+    log.set_search("load GONE")
+    assert texts(log) == "ERROR load failed"
+    log.set_search("ldf")
+    assert texts(log) == ""
+    log.set_search("")
+    assert log.shown.len() == 4
+}
+
+test "levels widen each other, and together with a search narrow" {
+    let log = mixed()
+    log.toggle_level(.Error)
+    log.toggle_level(.Warning)
+    assert texts(log) == "ERROR load failed, WARN slow"
+    log.set_search("slow")
+    assert texts(log) == "WARN slow"
+    assert log.undo_last() && log.shown.len() == 2
+    assert log.undo_last() && texts(log) == "ERROR load failed"
+    assert log.undo_last() && !log.undo_last()
+}
+
+test "new entries are narrowed as they come, even by their later lines" {
+    let log = mixed()
+    log.set_search("needle")
+    log.add(["ERROR a", "    at needle", "INFO needle", "INFO hay"])
+    assert texts(log) == "ERROR a, INFO needle"
+    assert log.following && log.cursor == 1
+}
+
+test "the cursor stays on its entry when narrowing changes" {
+    let log = mixed()
+    log.move_to(2)
+    log.toggle_level(.Warning)
+    assert log.cursor == 0 && !log.following
+    let _ = log.undo_last()
+    assert log.cursor == 2
+}
+
+test "moving past the end follows again" {
+    let log = mixed()
+    log.move_up(1)
+    assert !log.following && log.cursor == 2
+    log.move_down(1)
+    assert !log.following && log.cursor == 3
+    log.move_down(1)
+    assert log.following
+}
+
+priv fn numbered(from: u64, to: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for i in from..to {
+        lines.push("line $i")
+    }
+    lines
+}
+
+test "old entries fall off, and a paused view stays on its entry" {
+    let log = log_of(numbered(0, 5000))
+    log.move_to(4000)
+    log.top = 3990
+    log.add(numbered(5000, 5010))
+    assert log.entries.len() == MAX_LOG_LINES
+    assert log.cursor == 3990 && log.top == 3980
+    if log.entry_at(log.cursor) is .Some(entry) { assert entry.text == "line 4000" }
+    log.add(numbered(5010, 14000))
+    assert log.cursor == 0 && log.top == 0 && log.shown.len() == MAX_LOG_LINES
+}
+
+test "counts go down when entries fall off" {
+    let log = log_of(["ERROR a", "WARN b"])
+    log.add(numbered(0, 5000))
+    assert log.errors == 0 && log.warnings == 0
+}
+
+test "a trace without end does not grow one entry for ever" {
+    let lines: Vec<str> = []
+    for i in 0..20000u64 {
+        lines.push("    at $i")
+    }
+    let log = log_of(lines)
+    assert log.lines <= MAX_LOG_LINES && log.entries.len() > 1
+}
+
+test "huge lines are bounded by their size" {
+    let big = ""
+    for _ in 0..30000u64 {
+        big.push("x")
+    }
+    let log = LogView.new()
+    for _ in 0..1500u64 {
+        log.add([big.clone()])
+    }
+    assert log.bytes <= MAX_LOG_BYTES
+    assert log.shown.len() == log.entries.len()
+}

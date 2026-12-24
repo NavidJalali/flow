@@ -1,0 +1,263 @@
+/// Which columns a list has, what they say, and how they share the width.
+namespace flow
+
+@derive(std.Eq, Copy)
+pub enum Column {
+    Name
+    App
+    Health
+    Ready
+    Cpu
+    Memory
+    Restarts
+    Age
+    /// A column of a type flow does not know, as kubectl printed it.
+    Other { index: u64 }
+}
+
+@derive(std.Eq, Copy)
+pub struct Fitted {
+    column: Column
+    width: u64
+}
+
+/// Columns are this far apart.
+pub const COLUMN_GAP: u64 = 2
+
+/// Other columns go before a name has to be shorter than this.
+const COMFORTABLE_NAME: u64 = 32
+const SHORTEST_NAME: u64 = 8
+
+/// Long texts are shortened to this before any column has to go.
+const SHORTEST_TEXT: u64 = 16
+
+/// Replica counts above this are not drawn as dots.
+const MAX_DOTS: u64 = 10
+
+pub fn text_width(text: str) -> u64 { ui.tokens.str_width_with(text, .Unicode) }
+
+pub fn column_title(table: Table, column: Column) -> str {
+    match column {
+        .Name => "NAME",
+        .App => "APP",
+        .Health => "HEALTH",
+        .Ready => "READY",
+        .Cpu => "CPU",
+        .Memory => "MEMORY",
+        .Restarts => "RESTARTS",
+        .Age => "AGE",
+        .Other { index } => table.columns[index].clone(),
+    }
+}
+
+pub fn sort_of(table: Table, column: Column) -> SortBy {
+    match column {
+        .Name => .Name,
+        .App => .App,
+        .Health => .Health,
+        .Ready => .Ready,
+        .Cpu => .Cpu,
+        .Memory => .Memory,
+        .Restarts => .Restarts,
+        .Age => .Age,
+        .Other { index } => .Column { title: table.columns[index].clone() },
+    }
+}
+
+pub fn health_symbol(health: Health) -> str {
+    match health {
+        .Failing => "✖",
+        .Starting => "▲",
+        .Healthy => "●",
+        .Finished => "○",
+        .Unknown => "?",
+    }
+}
+
+priv fn replica_text(replicas: Replicas) -> str {
+    let counts = "${replicas.ready}/${replicas.wanted}"
+    if replicas.wanted == 0 || replicas.wanted > MAX_DOTS { return counts }
+    let dots = ""
+    for i in 0..replicas.wanted {
+        dots.push(if i < replicas.ready { "●" } else { "○" })
+    }
+    "$dots $counts"
+}
+
+/// `▰▰▱▱▱ 210m/500m`. The bar is only there when there is a limit to reach.
+priv fn gauge_text(g: Gauge, show: |u64| -> str) -> str {
+    let used = match g.used {
+        .Some(amount) => show(amount),
+        .None => "–",
+    }
+    let limit = match g.limit {
+        .Some(amount) => show(amount),
+        .None => "–",
+    }
+    if g.used is .None && g.limit is .None { return "–" }
+    let share: Option<u64> = match (g.used, g.limit) {
+        (.Some(amount), .Some(most)) => percent_of(amount, most),
+        _ => .None,
+    }
+    let blocks = match share {
+        .Some(percent) => bar(percent),
+        .None => "     ",
+    }
+    "$blocks $used/$limit"
+}
+
+pub fn cell_text(table: Table, entry: Entry, column: Column) -> str {
+    match column {
+        .Name => entry.name.clone(),
+        .App => match entry.app {
+            .Some(app) => app.as_str(),
+            .None => "–",
+        },
+        .Health => match entry.condition {
+            .Some(condition) => "${health_symbol(condition.health)} ${condition.words}",
+            .None => "–",
+        },
+        .Ready => match entry.replicas {
+            .Some(replicas) => replica_text(replicas),
+            .None => "–",
+        },
+        .Cpu => gauge_text(entry.cpu) { amount => Cpu { milli: amount }.show() },
+        .Memory => gauge_text(entry.memory) { amount => Memory { bytes: amount }.show() },
+        .Restarts => match entry.restarts {
+            .Some(restarts) => {
+                if restarts.count == 0 { "–" }
+                else if restarts.last.is_empty() { "${restarts.count}" }
+                else { "${restarts.count} · ${restarts.last}" }
+            }
+            .None => "–",
+        },
+        .Age => match column_index(table, "AGE") {
+            .Some(i) => table.rows[entry.row].cells[i].clone(),
+            .None => "–",
+        },
+        .Other { index } => table.rows[entry.row].cells[index].clone(),
+    }
+}
+
+priv fn columns_of(table: Table, resource: Option<Resource>) -> Vec<Column> {
+    let columns: Vec<Column> = []
+    let known = match resource {
+        .Some(kind) => !(kind is .Custom { .. }),
+        .None => true,
+    }
+    if !known {
+        for i in 0..table.columns.len() {
+            let title = table.columns[i].clone()
+            if title == "NAME" { columns.push(.Name) }
+            else if title == "AGE" { columns.push(.Age) }
+            else if title != "LABELS" { columns.push(.Other { index: i }) }
+        }
+        return columns
+    }
+    if column_index(table, "NAME") is .None { return columns }
+    columns.push(.Name)
+    if column_index(table, "LABELS") is .Some(_) { columns.push(.App) }
+    let is_workload = match resource {
+        .Some(kind) => kind.workload().is_some(),
+        .None => false,
+    }
+    if is_workload || column_index(table, "STATUS") is .Some(_) { columns.push(.Health) }
+    if is_workload { columns.push(.Ready) }
+    let is_pod = match resource {
+        .Some(kind) => kind.is_pods(),
+        .None => false,
+    }
+    if is_pod {
+        columns.push(.Cpu)
+        columns.push(.Memory)
+    }
+    if column_index(table, "RESTARTS") is .Some(_) { columns.push(.Restarts) }
+    if column_index(table, "AGE") is .Some(_) { columns.push(.Age) }
+    columns
+}
+
+/// The columns at their natural widths. Looks at every entry, so it runs when
+/// rows arrive and not for each frame. Narrowing does not change the widths,
+/// which keeps the columns still while typing a search.
+pub fn measure_columns(table: Table, entries: Vec<Entry>, resource: Option<Resource>) -> Vec<Fitted> {
+    let measured: Vec<Fitted> = []
+    for column in columns_of(table, resource) {
+        // Titles leave room for the arrow that shows the order.
+        let width = text_width(column_title(table, column)) + 2
+        for entry in entries {
+            let wide = text_width(cell_text(table, entry, column))
+            if wide > width { width = wide }
+        }
+        measured.push(Fitted { column, width })
+    }
+    measured
+}
+
+priv fn total_width(columns: Vec<Fitted>) -> u64 {
+    let total: u64 = 0
+    for i in 0..columns.len() {
+        // The first column can give way down to a comfortable width.
+        total += if i == 0 { std.num.min(columns[i].width, COMFORTABLE_NAME) } else { columns[i].width + COLUMN_GAP }
+    }
+    total
+}
+
+/// How soon a column goes when there is no room; the health always stays.
+priv fn dispensable(column: Column) -> u64 {
+    match column {
+        .App => 7,
+        .Restarts => 6,
+        .Age => 5,
+        .Ready => 4,
+        .Cpu => 3,
+        .Memory => 2,
+        .Other { .. } => 1,
+        .Name => 0,
+        .Health => 0,
+    }
+}
+
+/// Takes what is missing from the longest texts of a type flow does not know.
+priv fn shorten_texts(mut fitted: Vec<Fitted>, available: u64) {
+    while total_width(fitted) > available {
+        let longest: u64 = 0
+        for i in 1..fitted.len() {
+            if !(fitted[i].column is .Other { .. }) || fitted[i].width <= SHORTEST_TEXT { continue }
+            if longest == 0 || fitted[i].width > fitted[longest].width { longest = i }
+        }
+        if longest == 0 { return }
+        let excess = total_width(fitted) - available
+        fitted[longest].width -= std.num.min(excess, fitted[longest].width - SHORTEST_TEXT)
+    }
+}
+
+/// The columns that fit in `available`, with the first one taking what is left.
+pub fn fit_columns(columns: Vec<Fitted>, available: u64) -> Vec<Fitted> {
+    let fitted = columns.clone()
+    shorten_texts(mut fitted, available)
+    while total_width(fitted) > available {
+        let worst: u64 = 0
+        for i in 1..fitted.len() {
+            let own = dispensable(fitted[i].column)
+            if own > 0 && (worst == 0 || own >= dispensable(fitted[worst].column)) { worst = i }
+        }
+        if worst == 0 { break }
+        let _ = fitted.remove(worst) catch { std.NotFound => break }
+    }
+    if fitted.is_empty() { return fitted }
+    let rest = total_width(fitted) - std.num.min(fitted[0].width, COMFORTABLE_NAME)
+    let room = std.u64.saturating_sub(available, rest)
+    fitted[0].width = std.num.min(fitted[0].width, std.num.max(room, SHORTEST_NAME))
+    // Columns that went may have left room for a text that was shortened.
+    let spare = std.u64.saturating_sub(room, fitted[0].width)
+    for i in 1..fitted.len() {
+        for column in columns {
+            if column.column == fitted[i].column && column.width > fitted[i].width {
+                let more = std.num.min(spare, column.width - fitted[i].width)
+                fitted[i].width += more
+                spare -= more
+            }
+        }
+    }
+    fitted
+}

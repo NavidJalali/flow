@@ -1,0 +1,125 @@
+namespace flow
+
+priv fn app_name(labels: str, pod: str) -> str {
+    match app_of(labels, pod) {
+        .Some(app) => app.as_str(),
+        .None => "-",
+    }
+}
+
+test "ages are durations" {
+    assert Age.parse("3d4h")?.seconds == 273600
+    assert Age.parse("45s")?.seconds == 45
+    assert Age.parse("2y10d")?.seconds == 63936000
+    assert Age.parse("3d")?.seconds < Age.parse("12d")?.seconds
+    assert (try Age.parse("<unknown>")).is_err()
+    assert (try Age.parse("")).is_err()
+    assert (try Age.parse("12")).is_err()
+    assert (try Age.parse("99999999999999999999d")).is_err()
+    assert (try Age.parse("9999999999999999999y")).is_err()
+}
+
+test "restarts keep the count and when" {
+    let r = Restarts.parse("14 (5m ago)")?
+    assert r.count == 14 && r.last == "5m ago"
+    assert Restarts.parse("0")?.last == ""
+    assert (try Restarts.parse("many")).is_err()
+}
+
+test "statuses become health in plain words" {
+    assert condition_of("CrashLoopBackOff", .None).health == Health.Failing
+    assert condition_of("CrashLoopBackOff", .None).words == "crash looping"
+    assert condition_of("ImagePullBackOff", .None).words == "cannot pull image"
+    assert condition_of("ContainerCreating", .None).health == Health.Starting
+    assert condition_of("Init:0/2", .None).health == Health.Starting
+    assert condition_of("Init:CrashLoopBackOff", .None).health == Health.Failing
+    assert condition_of("Completed", .None).health == Health.Finished
+    assert condition_of("Active", .None).words == "active"
+    assert condition_of("Running", .Some(Replicas { ready: 2, wanted: 2 })).words == "running"
+    let partly = condition_of("Running", .Some(Replicas { ready: 1, wanted: 2 }))
+    assert partly.health == Health.Starting && partly.words == "1 of 2 ready"
+    let odd = condition_of("SomethingNew", .None)
+    assert odd.health == Health.Unknown && odd.words == "SomethingNew"
+}
+
+test "the app comes from controller labels first" {
+    assert app_name("app=x,pod-template-hash=7d9f", "api-7d9f-2xkqp") == "api"
+    assert app_name("app=x,statefulset.kubernetes.io/pod-name=worker-0", "worker-0") == "worker"
+    assert app_name("batch.kubernetes.io/job-name=nightly", "nightly-abc") == "nightly"
+    assert app_name("job-name=nightly", "nightly-abc") == "nightly"
+    assert app_name("app=x,app.kubernetes.io/name=web", "p") == "web"
+    assert app_name("app=x", "p") == "x"
+}
+
+test "a pod without a known label has no app" {
+    assert app_name("<none>", "p") == "-"
+    assert app_name("", "p") == "-"
+    assert app_name("tier=web", "p") == "-"
+    assert app_name("app=", "p") == "-"
+}
+
+test "reads pods into typed entries" {
+    let table = parse_table("NAME             READY   STATUS             RESTARTS      AGE   LABELS\napi-7d9f-9mztr   1/2     CrashLoopBackOff   14 (5m ago)   3d    app=api,pod-template-hash=7d9f\nlone             1/1     Running            0             12d   <none>\n")
+    let entries = read_entries(table, .Some(.Pods))
+    assert entries.len() == 2
+    assert entries[0].name == "api-7d9f-9mztr"
+    assert entries[0].app is .Some(_)
+    assert entries[0].restarts is .Some(_)
+    assert entries[0].age is .Some(_)
+    assert entries[1].row == 1
+    assert entries[1].app is .None
+}
+
+priv fn workload_words(ready: str) -> str {
+    let entries = read_entries(parse_table("NAME   READY   AGE\napi    $ready     3d\n"), .Some(.Deployments))
+    match entries[0].condition {
+        .Some(condition) => "${std.text.show(condition.health)}: ${condition.words}",
+        .None => "none",
+    }
+}
+
+test "a workload's health comes from its replicas" {
+    assert workload_words("3/3") == "Health.Healthy: all ready"
+    assert workload_words("2/3") == "Health.Starting: 2 of 3 ready"
+    assert workload_words("0/3") == "Health.Failing: none ready"
+    assert workload_words("0/0") == "Health.Finished: scaled to zero"
+}
+
+test "other types keep their own status words, without a verdict" {
+    let entries = read_entries(parse_table("NAME   STATUS\nx      Odd\n"), .Some(Resource.parse("cm")?))
+    if entries[0].condition is .Some(condition) {
+        assert condition.health == Health.Unknown && condition.words == "Odd"
+    } else {
+        assert false
+    }
+}
+
+test "rows without a name are still entries" {
+    let entries = read_entries(parse_table("LAST SEEN   REASON\n5m          Pulled\n"), .Some(Resource.parse("events")?))
+    assert entries.len() == 1
+    assert entries[0].name == ""
+}
+
+priv fn judged(status: str) -> str {
+    let condition = condition_of(status, .None)
+    "${health_word(condition.health)}: ${condition.words}"
+}
+
+test "every usual way to fail counts as failing" {
+    assert judged("CreateContainerError") == "failing: cannot create container"
+    assert judged("RunContainerError") == "failing: cannot run container"
+    assert judged("InvalidImageName") == "failing: bad image name"
+    assert judged("StartError") == "failing: cannot start"
+    assert judged("ContainerCannotRun") == "failing: cannot run container"
+    assert judged("ContainerStatusUnknown") == "failing: container lost"
+    assert judged("ExitCode:137") == "failing: exit code 137"
+    assert judged("Signal:9") == "failing: signal 9"
+    assert judged("Failed") == "failing: failed"
+}
+
+test "a failing init container is failing, and an odd one is shown as it came" {
+    assert judged("Init:ExitCode:137") == "failing: exit code 137"
+    assert judged("Init:CreateContainerError") == "failing: cannot create container"
+    assert judged("Init:1/3") == "starting: starting"
+    assert judged("Init:Strange") == "unknown: Init:Strange"
+}

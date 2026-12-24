@@ -1,0 +1,164 @@
+/// Wires the terminal, the UI state and the kubectl worker together.
+namespace flow
+
+priv fn hand_over(mut s: State, requests: std.sync.Channel<Request>, logs: std.sync.Channel<LogRequest>, vitals: std.sync.Channel<VitalsRequest>) {
+    for request in s.vitals_outbox {
+        let _ = vitals.send(request.clone())
+    }
+    s.vitals_outbox.clear()
+    for request in s.log_outbox {
+        let _ = logs.send(request.clone())
+    }
+    s.log_outbox.clear()
+    for request in s.outbox {
+        let _ = requests.send(request.clone())
+    }
+    s.outbox.clear()
+}
+
+/// Called when a result arrives. What a key asks for waits for the next one, at
+/// most until the list refreshes.
+priv fn hand_over_types(mut s: State, wanted: std.sync.Channel<id.ContextName>) {
+    for context in s.types_outbox {
+        let _ = wanted.send(context.clone())
+    }
+    s.types_outbox.clear()
+}
+
+/// Writes a newly chosen namespace or theme at once, so that closing the terminal
+/// window does not lose it.
+priv fn keep_choice(mut s: State, file: Option<str>) needs { std.sys.Fs } {
+    if s.chosen is .Some(place) {
+        if file is .Some(path) {
+            try { save_place(path, place.clone())? } catch {
+                std.sys.IoError { .. } => s.notice = .Problem { text: "Could not save the namespace to $path" },
+            }
+        }
+        s.chosen = .None
+    }
+    if s.look_chosen is .Some(look) {
+        if file is .Some(path) {
+            try { save_look(path, look)? } catch {
+                std.sys.IoError { .. } => s.notice = .Problem { text: "Could not save the theme beside $path" },
+            }
+        }
+        s.look_chosen = .None
+    }
+}
+
+pub fn handle_event(
+    mut s: State,
+    ev: terminal.Event,
+    requests: std.sync.Channel<Request>,
+    logs: std.sync.Channel<LogRequest>,
+    vitals: std.sync.Channel<VitalsRequest>,
+    file: Option<str>,
+) -> tui.Action needs { std.sys.Fs } {
+    match ev {
+        .Key { code, mods, kind, key: _, us_key: _ } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            let quit = on_key(mut s, code, mods)
+            hand_over(mut s, requests, logs, vitals)
+            keep_choice(mut s, file)
+            if quit { .Quit } else { .Redraw }
+        }
+        _ => .None,
+    }
+}
+
+priv fn run() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+} {
+    let program = std.sys.Env.var("FLOW_KUBECTL") ?? "kubectl"
+    let kubectl = Kubectl { program: program.clone() }
+    let log_kubectl = Kubectl { program: program.clone() }
+    let vitals_kubectl = Kubectl { program: program.clone() }
+    let types_kubectl = Kubectl { program }
+    // Mouse tracking stays off so that names and manifests can be selected and copied.
+    let config = tui.RunConfig { title: "flow", mouse: false }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let results = std.sync.Channel.new<Msg>(64)
+    defer std.sync.Channel.release(results)
+    let requests = std.sync.Channel.new<Request>(0)
+    defer std.sync.Channel.release(requests)
+
+    let log_requests = std.sync.Channel.new<LogRequest>(0)
+    defer std.sync.Channel.release(log_requests)
+
+    let vitals_requests = std.sync.Channel.new<VitalsRequest>(0)
+    defer std.sync.Channel.release(vitals_requests)
+
+    let types_wanted = std.sync.Channel.new<id.ContextName>(0)
+    defer std.sync.Channel.release(types_wanted)
+
+    let file = memory_path(std.sys.Env.var("XDG_STATE_HOME"), std.sys.Env.var("HOME"))
+    let state = State.new()
+    if file is .Some(path) {
+        state.memory = load_memory(path)
+        state.look = load_look(path) ?? state.look
+    }
+    hand_over(mut state, requests, log_requests, vitals_requests)
+
+    let status = scope {
+        let worker = fork { work(kubectl, requests, results, waker) }
+        let follower = fork { follow_logs(log_kubectl, log_requests, results, waker) }
+        let collector = fork { collect(vitals_kubectl, vitals_requests, results, waker) }
+        let discoverer = fork { discover(types_kubectl, types_wanted, results, waker) }
+        let status = tui.run(
+            mut rt, mut state, config, wake, results,
+            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, move msg =>
+                apply(mut s, move msg)
+                hand_over(mut s, requests, log_requests, vitals_requests)
+                hand_over_types(mut s, types_wanted)
+                tui.Action.Redraw
+            },
+            { mut s, ev, _ => handle_event(mut s, ev, requests, log_requests, vitals_requests, file.clone()) },
+        )
+        std.sync.Channel.close(log_requests)
+        std.sync.Channel.close(vitals_requests)
+        std.sync.Channel.close(types_wanted)
+        std.sync.Channel.close(requests)
+        std.sync.Channel.close(results)
+        // Waited for, always: it returns within a frame, having killed kubectl.
+        let _ = follower.join()
+        // A stuck kubectl cannot be interrupted, so leave without waiting for a
+        // listing. A change the user confirmed is always seen through.
+        if state.unfinished == 0 {
+            std.sys.Process.exit(if status == 0 { 0 } else { 1 })
+        }
+        std.sys.Stdio.eprintln("Finishing the last change before exiting...")
+        let _ = worker.join()
+        let _ = collector.join()
+        let _ = discoverer.join()
+        status
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.tasks.PoolTasks,
+    } {
+        run()
+    }
+}

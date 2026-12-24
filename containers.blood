@@ -1,0 +1,84 @@
+/// The containers of one pod, whose logs can be read. The measurements do not
+/// do for this: they come every 15 seconds, if at all, and leave out containers
+/// that only run at the start.
+namespace flow
+
+@derive(std.Eq, Copy)
+pub enum ContainerKind {
+    Main
+    /// Starts before the main ones, and keeps running beside them.
+    Sidecar
+    Init
+    /// Added to a running pod by `kubectl debug`.
+    Debug
+}
+
+pub struct PodContainer {
+    name: id.ContainerName
+    kind: ContainerKind
+}
+
+pub struct PodContainers {
+    all: Vec<PodContainer>
+    /// The one kubectl picks when none is asked for.
+    usual: Option<id.ContainerName>
+}
+
+/// How far flow is with learning the containers of the pod whose log is open.
+pub enum Roster {
+    Asked
+    Known { found: PodContainers }
+    Failed { error: str }
+}
+
+pub fn ContainerKind.word(kind: ContainerKind) -> str {
+    match kind {
+        .Main => "",
+        .Sidecar => "sidecar",
+        .Init => "init",
+        .Debug => "debug",
+    }
+}
+
+/// Whether there is anything to choose from.
+pub fn Roster.has_several(r: Roster) -> bool { r is .Known { found } && found.all.len() > 1 }
+
+/// Only names, so that nothing a container holds is ever printed.
+pub fn containers_args(place: Place, name: id.ObjectName) -> Vec<str> {
+    let path = r#"jsonpath={"D\t"}{.metadata.annotations.kubectl\.kubernetes\.io/default-container}{"\n"}"#
+    path.push(r#"{range .spec.containers[*]}{"C\t"}{.name}{"\n"}{end}"#)
+    path.push(r#"{range .spec.initContainers[*]}{"I\t"}{.name}{"\t"}{.restartPolicy}{"\n"}{end}"#)
+    path.push(r#"{range .spec.ephemeralContainers[*]}{"E\t"}{.name}{"\n"}{end}"#)
+    place_args(place, ["get", "pods", name.as_str(), "-o", path])
+}
+
+/// Reads what `containers_args` prints: a line for each container, told apart by
+/// its first word, after one with the container the pod wants shown first.
+pub fn parse_containers(text: str) -> PodContainers {
+    let found = PodContainers { all: [], usual: .None }
+    let wish = ""
+    for line in text.lines() {
+        let words = line.split("\t")
+        let mark = word_at(words, 0)
+        if mark == "D" {
+            wish = word_at(words, 1)
+            continue
+        }
+        let kind: ContainerKind = match mark {
+            "C" => .Main,
+            "I" => if word_at(words, 2) == "Always" { .Sidecar } else { .Init },
+            "E" => .Debug,
+            _ => continue,
+        }
+        try {
+            found.all.push(PodContainer { name: id.ContainerName.parse(word_at(words, 1))?, kind })
+        } catch {
+            std.Malformed { .. } => continue,
+        }
+    }
+    for each in found.all {
+        if each.name.as_str() == wish { found.usual = .Some(each.name.clone()) }
+    }
+    if found.usual is .None && !found.all.is_empty() { found.usual = .Some(found.all[0].name.clone()) }
+    found
+}

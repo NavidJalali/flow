@@ -1,0 +1,164 @@
+#!/bin/sh
+# Stands in for kubectl in tests and demos. It only knows the commands flow is
+# meant to send, and fails on anything else. Nothing here reaches a cluster.
+[ -n "$FLOW_FAKE_LOG" ] && echo "$*" >> "$FLOW_FAKE_LOG"
+[ -n "$FLOW_FAKE_DELAY" ] && sleep "$FLOW_FAKE_DELAY"
+
+case "$*" in
+"config current-context") echo demo-a ;;
+"config get-contexts -o name") printf 'demo-a\ndemo-b\n' ;;
+"--context demo-a --request-timeout=15s config view --minify -o jsonpath={..namespace}") printf shop ;;
+"--context demo-b --request-timeout=15s config view --minify -o jsonpath={..namespace}") ;;
+"--context demo-a --request-timeout=15s api-resources --verbs=list")
+    cat <<'TABLE'
+NAME              SHORTNAMES   APIVERSION           NAMESPACED   KIND
+pods              po           v1                   true         Pod
+serviceaccounts   sa           v1                   true         ServiceAccount
+certificates      cert,certs   cert-manager.io/v1   true         Certificate
+networkpolicies   netpol       networking.k8s.io/v1 true         NetworkPolicy
+TABLE
+    ;;
+"--context demo-b --request-timeout=15s api-resources --verbs=list")
+    printf 'NAME   SHORTNAMES   APIVERSION   NAMESPACED   KIND\npods   po           v1           true         Pod\n'
+    echo 'error: unable to retrieve the complete list of server APIs: metrics.k8s.io/v1beta1' >&2
+    exit 1 ;;
+*" api-resources --verbs=list") echo "Unable to connect to the server: demo outage" >&2; exit 1 ;;
+*"get serviceaccounts")
+    printf 'NAME       SECRETS   AGE\ndefault    0         400d\napi        0         40d\nreporter   1         12d\n' ;;
+*"get namespaces")
+    printf 'NAME      STATUS   AGE\ndefault   Active   400d\nshop      Active   40d\nbilling   Active   12d\n' ;;
+*"-n broken get pods --show-labels")
+    echo "E1223 memcache.go: noise" >&2
+    echo "Unable to connect to the server: demo outage" >&2
+    exit 1 ;;
+*"get deployments api -o jsonpath={.spec.selector}")
+    printf '{"matchLabels":{"app":"api"}}' ;;
+*"get statefulsets worker -o jsonpath={.spec.selector}")
+    printf '{"matchLabels":{"app":"worker"}}' ;;
+*"get deployments bare -o jsonpath={.spec.selector}") printf '{}' ;;
+*"get pods --selector=app=api --show-labels")
+    cat <<'TABLE'
+NAME             READY   STATUS             RESTARTS      AGE   LABELS
+api-7d9f-2xkqp   2/2     Running            0             3d    app=api,pod-template-hash=7d9f
+api-7d9f-9mztr   1/2     CrashLoopBackOff   14 (5m ago)   3d    app=api,pod-template-hash=7d9f
+TABLE
+    ;;
+*"get pods --selector=app=worker --show-labels")
+    printf 'NAME       READY   STATUS    RESTARTS   AGE   LABELS\nworker-0   1/1     Running   0          12d   app=worker,statefulset.kubernetes.io/pod-name=worker-0\n' ;;
+*"get pods --show-labels")
+    cat <<'TABLE'
+NAME             READY   STATUS             RESTARTS      AGE   LABELS
+api-7d9f-2xkqp   2/2     Running            0             3d    app=api,pod-template-hash=7d9f
+api-7d9f-9mztr   1/2     CrashLoopBackOff   14 (5m ago)   3d    app=api,pod-template-hash=7d9f
+worker-0         1/1     Running            0             12d   app=worker,statefulset.kubernetes.io/pod-name=worker-0
+TABLE
+    ;;
+*"-n broken top pods --containers") echo "error: Metrics API not available" >&2; exit 1 ;;
+*"top pods --containers")
+    cat <<'TABLE'
+POD              NAME     CPU(cores)   MEMORY(bytes)
+api-7d9f-2xkqp   app      210m         490Mi
+api-7d9f-2xkqp   proxy    12m          40Mi
+api-7d9f-9mztr   app      480m         300Mi
+worker-0         worker   35m          1677Mi
+TABLE
+    ;;
+*"get pods -o jsonpath={range"*)
+    printf 'P\tapi-7d9f-2xkqp\nC\tapp\t100m\t256Mi\t500m\t512Mi\t\t2Gi\nC\tproxy\t10m\t32Mi\t100m\t128Mi\t\t\nS\tapp\t0\t\t\t\nS\tproxy\t0\t\t\t\n'
+    printf 'P\tapi-7d9f-9mztr\nC\tapp\t100m\t256Mi\t500m\t512Mi\t\t2Gi\nS\tapp\t14\tOOMKilled\t137\t2026-12-24T01:00:18Z\n'
+    printf 'P\tworker-0\nC\tworker\t250m\t1Gi\t\t\t\t\nS\tworker\t0\t\t\t\nV\tdata-worker-0\n' ;;
+*"get deployments")
+    printf 'NAME   READY   UP-TO-DATE   AVAILABLE   AGE\napi    2/3     3            2           40d\n' ;;
+*"get statefulsets")
+    printf 'NAME     READY   AGE\nworker   1/1     12d\n' ;;
+"--context demo-a -n shop logs done --follow --tail=1000")
+    echo 'Defaulted container "app" out of: app, proxy' >&2
+    printf 'started\nfinished\n' ;;
+*" logs api-7d9f-"*" --container=proxy --follow --tail=1000")
+    printf 'proxy ready\nGET /health 200\n'
+    exec sleep 30 ;;
+*" logs api-7d9f-"*" --container=app --follow --tail=1000")
+    printf 'starting up\nlistening on :8080\n'
+    exec sleep 30 ;;
+*" logs api-7d9f-"*" --container=mesh --follow --tail=1000")
+    printf 'mesh joined\n'
+    exec sleep 30 ;;
+*" logs api-7d9f-"*" --container=migrate --follow --tail=1000")
+    printf 'migrating\nmigrated 3 tables\n' ;;
+*" logs api-7d9f-9mztr --previous --tail=1000"|*" logs api-7d9f-9mztr --container=app --previous --tail=1000")
+    printf 'INFO starting up\nWARN database is slow\nFATAL cannot reach the database\n' ;;
+*" logs gone --previous --tail=1000")
+    echo 'Error from server (NotFound): pods "gone" not found' >&2
+    exit 1 ;;
+*" logs api-7d9f-"*" --previous --tail=1000"|*" logs worker-0 --previous --tail=1000"|*" logs worker-0 --container=worker --previous --tail=1000")
+    echo 'E1223 memcache.go: noise' >&2
+    echo 'Error from server (BadRequest): previous terminated container "x" in pod "y" not found' >&2
+    exit 1 ;;
+*" logs worker-0 --container=worker --follow --tail=1000")
+    printf 'working\n'
+    exec sleep 30 ;;
+*" --container="*)
+    echo "unexpected command: $*" >&2
+    exit 1 ;;
+*" logs "*" --follow --tail=1000")
+    printf 'starting up\nlistening on :8080\n\033[31mERROR\033[0m upstream timed out\n'
+    exec sleep 30 ;;
+*"-n shop get pods api-7d9f-"*" -o jsonpath={\"D\\t\"}"*)
+    printf 'D\t\nC\tapp\nC\tproxy\nI\tmigrate\t\nI\tmesh\tAlways\n' ;;
+*"-n shop get pods worker-0 -o jsonpath={\"D\\t\"}"*)
+    printf 'D\t\nC\tworker\n' ;;
+*"-n shop get pods gone -o jsonpath={\"D\\t\"}"*)
+    echo 'Error from server (NotFound): pods "gone" not found' >&2
+    exit 1 ;;
+"--context demo-a --request-timeout=15s -n shop describe pods/api-7d9f-9mztr")
+    cat <<'TEXT'
+Name:             api-7d9f-9mztr
+Namespace:        shop
+Node:             node-1/10.0.0.1
+Labels:           app=api
+                  pod-template-hash=7d9f
+Status:           Running
+Controlled By:    ReplicaSet/api-7d9f
+Init Containers:
+  migrate:
+    Image:          example/migrate:1
+    State:          Terminated
+      Reason:       Completed
+Containers:
+  app:
+    Image:          example/api:1.2
+    State:          Waiting
+      Reason:       CrashLoopBackOff
+    Last State:     Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+    Restart Count:  14
+  proxy:
+    Image:          example/proxy:3
+    State:          Running
+Conditions:
+  Type              Status
+  Ready             False
+Events:
+  Type     Reason   Age                 From     Message
+  ----     ------   ----                ----     -------
+  Normal   Pulled   10m (x14 over 3d)   kubelet  Container image "example/api:1.2" already present on machine
+  Warning  BackOff  2m (x300 over 3d)   kubelet  Back-off restarting failed container app in pod api-7d9f-9mztr_shop
+TEXT
+    ;;
+"--context demo-a --request-timeout=15s -n shop describe deployments/api")
+    printf 'Name:       api\nReplicas:   3 desired | 2 available\nEvents:     <none>\n' ;;
+"--context demo-a --request-timeout=15s -n shop describe pods/api")
+    echo 'Error from server (NotFound): pods "api" not found' >&2
+    exit 1 ;;
+*"-o jsonpath={.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}")
+    printf 'ReplicaSet/api-7d9f' ;;
+*" -o yaml")
+    printf 'apiVersion: v1\nkind: Pod\nmetadata:\n  name: api-7d9f-2xkqp\n  namespace: shop\n' ;;
+*"-n shop delete pods "*" --wait=false") echo deleted ;;
+*"-n shop rollout restart deployments/api") echo restarted ;;
+*"-n shop scale deployments/api --replicas=5") echo scaled ;;
+*)
+    echo "unexpected command: $*" >&2
+    exit 1 ;;
+esac

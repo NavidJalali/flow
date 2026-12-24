@@ -1,0 +1,395 @@
+/// Drawing: turns the state into the screen. Everything that came from the
+/// cluster goes through sanitizing before it reaches the terminal.
+namespace flow
+
+/// Rows around a manifest: header, two of space, its title, status and hints.
+const CHROME_ROWS: u64 = 6
+
+priv fn clean(text: str) -> str {
+    if terminal.has_term_hazard(text) { terminal.sanitize(text) } else { text.clone() }
+}
+
+priv fn pen(ink: tui.InkPen) -> tui.TextOptions {
+    tui.TextOptions { foreground: ink.foreground, attributes: ink.attributes }
+}
+
+priv fn strong(ink: tui.InkPen) -> tui.TextOptions {
+    tui.TextOptions { foreground: ink.foreground, attributes: ink.attributes, bold: true }
+}
+
+/// Where the user is, from the cluster down to the list.
+priv fn trail(s: State) -> str {
+    if s.page is .Contexts { return "Contexts" }
+    let path = match s.place {
+        .Some(place) => "${place.context.as_str()} › ",
+        .None => "",
+    }
+    if s.page is .Of { resource } {
+        if resource is .Namespaces { return "${path}Namespaces" }
+        if s.place is .Some(place) { path.push("${place.ns.as_str()} › ") }
+        if resource is .PodsOf { workload, name } {
+            path.push("${resource_title(workload.resource())} › ${name.as_str()} › ")
+        }
+        path.push(resource_title(resource))
+    }
+    if is_log(base_mode(s)) {
+        if s.log.name is .Some(name) { path.push(" › ${name.as_str()} › Logs") }
+    }
+    if base_mode(s) == Mode.Vitals {
+        if s.vitals_name is .Some(name) { path.push(" › ${name.as_str()} › Vitals") }
+    }
+    if base_mode(s) == Mode.Describe {
+        if s.description.name is .Some(name) { path.push(" › ${name.as_str()} › Describe") }
+    }
+    path
+}
+
+pub fn resource_title(resource: Resource) -> str {
+    match resource {
+        .Namespaces => "Namespaces",
+        .Pods => "Pods",
+        .PodsOf { .. } => "Pods",
+        .Deployments => "Deployments",
+        .StatefulSets => "Stateful sets",
+        .Custom { name } => name.as_str(),
+    }
+}
+
+/// What is on screen, also while a menu lies over it.
+priv fn base_mode(s: State) -> Mode { if s.mode == Mode.Menu { s.menu_over } else { s.mode } }
+
+priv fn is_log(mode: Mode) -> bool { mode == Mode.Logs || mode == Mode.LogSearch || mode == Mode.LogEntry }
+
+priv fn draw_header(s: State, width: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let log = is_log(base_mode(s))
+    let (state, ink) = if log && s.log.run == Run.Previous { ("● previous run", th.warn) }
+        else if log && !s.log.following && !s.log.ended { ("‖ paused", th.warn) }
+        else if log && s.log.ended { ("● ended", th.quiet) }
+        else if log { ("● following", th.ok) }
+        else if !s.fetch_error.is_empty() { ("● error", th.danger) }
+        else if s.place is .None && !(s.page is .Contexts) { ("● connecting", th.warn) }
+        else if !s.loaded { ("● loading", th.warn) }
+        else { ("● live", th.ok) }
+    let room = std.u64.saturating_sub(width, text_width(state) + 9)
+    v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1), background: th.raised) { v =>
+        v.text("flow", strong(th.accent))
+        v.text(ui.tokens.fit(clean(trail(s)), room, .Middle), strong(th.title))
+        v.spacer(.Fill, .fixed(1))
+        v.text(state, pen(ink))
+    }
+}
+
+priv fn page_label(page: Page) -> str {
+    match page {
+        .Contexts => "contexts",
+        .Of { resource } => resource.kubectl(),
+    }
+}
+
+/// One manifest line, with the key tinted so the structure is easy to scan.
+priv fn draw_yaml_line(line: str, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let text = clean(line)
+    try {
+        let colon = text.find(":")?
+        let key = text[0..colon + 1].clone()
+        let value = text[colon + 1..].clone()
+        v.rich(height: .fixed(1)) { v =>
+            v.span(key, tui.Style { foreground: th.accent.foreground })
+            v.span(value, tui.Style { foreground: th.text.foreground })
+        }
+    } catch {
+        std.NotFound => v.text(text, pen(th.text)),
+    }
+}
+
+priv fn draw_yaml(s: State, height: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.col(width: .Fill, height: .Fill, padding: .x(1)) { v =>
+        if s.yaml_name is .Some(name) {
+            v.text_untrusted("${page_label(s.page)}/${name.as_str()}", strong(th.title))
+        }
+        if s.yaml_lines.is_empty() {
+            v.text("Loading...", pen(th.quiet))
+        }
+        for i in s.yaml_top..s.yaml_lines.len() {
+            if i - s.yaml_top >= height { break }
+            draw_yaml_line(s.yaml_lines[i], mut v)
+        }
+    }
+}
+
+priv fn draw_status(s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
+        if s.mode == Mode.Search {
+            v.text("/${s.narrowing.search}█", pen(th.accent))
+        } else if s.mode == Mode.LogSearch {
+            v.text("/${s.log.search}█", pen(th.accent))
+        } else {
+            match s.notice {
+                .Success { text } => v.text_untrusted(text, pen(th.ok)),
+                .Problem { text } => v.text_untrusted(text, pen(th.danger)),
+                .Hint { text } => v.text_untrusted(text, pen(th.quiet)),
+                .Quiet => {
+                    if !s.fetch_error.is_empty() && !s.entries.is_empty() {
+                        v.text_untrusted("Not refreshed: ${s.fetch_error}", pen(th.danger))
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Hint {
+    key: str
+    label: str
+}
+
+priv fn hint(mut hints: Vec<Hint>, key: str, label: str) {
+    hints.push(Hint { key: key.clone(), label: label.clone() })
+}
+
+/// What `enter` does to the selected row, in lower case.
+priv fn enter_word(s: State) -> Option<str> {
+    if s.selected is .Some(on) {
+        for each in actions_for(s.page, on) {
+            if each.key == terminal.KEY_ENTER {
+                return .Some(match each.label {
+                    "Use" => "use",
+                    "Select" => "select",
+                    "Pods" => "pods",
+                    "Logs" => "logs",
+                    _ => "fold",
+                })
+            }
+        }
+    }
+    .None
+}
+
+priv fn hints_for(s: State) -> Vec<Hint> {
+    let hints: Vec<Hint> = []
+    if s.mode == Mode.Confirm {
+        hint(mut hints, "y", "confirm")
+        hint(mut hints, "n", "cancel")
+    } else if s.mode == Mode.Yaml {
+        hint(mut hints, "j/k", "scroll")
+        hint(mut hints, "space", "page")
+        hint(mut hints, "g/G", "top/end")
+        hint(mut hints, "esc", "back")
+    } else if s.mode == Mode.Describe {
+        hint(mut hints, "e", "events")
+        hint(mut hints, "j/k", "scroll")
+        hint(mut hints, "space", "page")
+        hint(mut hints, "g/G", "top/end")
+        hint(mut hints, "esc", "back")
+    } else if s.mode == Mode.Vitals {
+        hint(mut hints, "enter", "logs")
+        hint(mut hints, "j/k", "scroll")
+        hint(mut hints, "esc", "back")
+    } else if s.mode == Mode.LogEntry {
+        hint(mut hints, "j/k", "scroll")
+        hint(mut hints, "space", "page")
+        hint(mut hints, "esc", "back")
+    } else if s.mode == Mode.Logs {
+        hint(mut hints, "enter", "open")
+        hint(mut hints, "/", "search")
+        let paused = !s.log.following && !s.log.ended
+        if paused { hint(mut hints, "G", "follow") }
+        hint(mut hints, "p", if s.log.run == Run.Previous { "current" } else { "previous" })
+        if s.log.roster.has_several() { hint(mut hints, "c", "container") }
+        hint(mut hints, "f", "level")
+        hint(mut hints, "w", if s.log.wrap { "cut" } else { "wrap" })
+        hint(mut hints, "r", if s.log.raw { "tidy" } else { "raw" })
+        hint(mut hints, "g", "top")
+        if !paused { hint(mut hints, "G", if s.log.run == Run.Previous { "end" } else { "follow" }) }
+        hint(mut hints, "esc", if s.log.steps.is_empty() { "back" } else { "undo" })
+    } else if s.mode == Mode.Help {
+        hint(mut hints, "any key", "close")
+    } else if s.mode == Mode.List {
+        if enter_word(s) is .Some(word) { hint(mut hints, "enter", word) }
+        hint(mut hints, "/", "search")
+        hint(mut hints, "f", "filter")
+        hint(mut hints, "o", "sort")
+        hint(mut hints, "space", "actions")
+        hint(mut hints, ":", "go to")
+        if s.page is .Of(.PodsOf { .. }) { hint(mut hints, "esc", "back") }
+        hint(mut hints, "?", "help")
+    } else if s.mode == Mode.Menu {
+        hint(mut hints, "↑/↓", "move")
+        let ticking = match s.menu {
+            .Some(menu) => menu.kind.ticks(),
+            .None => false,
+        }
+        hint(mut hints, "enter", if ticking { "tick" } else { "choose" })
+        hint(mut hints, "esc", "close")
+    } else {
+        hint(mut hints, "enter", "apply")
+        hint(mut hints, "esc", "cancel")
+    }
+    hints
+}
+
+priv fn hints_width(hints: Vec<Hint>) -> u64 {
+    let total: u64 = 0
+    for each in hints {
+        total += text_width(each.key) + text_width(each.label) + 3
+    }
+    total
+}
+
+/// Hints that do not fit are left out whole, but never the last one: help, or
+/// the way back.
+priv fn draw_hints(s: State, width: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let hints = hints_for(s)
+    while hints.len() > 1 && hints_width(hints) > width {
+        let at = hints.len() - 2
+        let _ = hints.remove(at) catch { std.NotFound => break }
+    }
+    v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { v =>
+        for each in hints {
+            v.rich { v =>
+                v.span(each.key, tui.Style { foreground: th.accent.foreground, bold: true })
+                v.span(" ${each.label}", tui.Style { foreground: th.quiet.foreground })
+            }
+        }
+    }
+}
+
+priv fn dialog_box(th: tui.Theme) -> tui.Overlay {
+    tui.Overlay {
+        border: .Rounded,
+        border_color: th.border_focus,
+        background: th.overlay,
+        padding: .xy(2, 1),
+        min_width: 46,
+    }
+}
+
+/// What the pending request will do, in words.
+struct Headline {
+    title: str
+    place: Place
+}
+
+priv fn kind_word(workload: Workload) -> str {
+    match workload {
+        .Deployment => "deployment",
+        .StatefulSet => "stateful set",
+    }
+}
+
+priv fn headline(request: Request) -> Option<Headline> {
+    match request {
+        .DeletePod { place, name } => .Some(Headline { title: "Delete pod ${name.as_str()}?", place: place.clone() }),
+        .Restart { place, workload, name } =>
+            .Some(Headline { title: "Restart ${kind_word(workload)} ${name.as_str()}?", place: place.clone() }),
+        .Scale { place, workload, name, replicas: _ } =>
+            .Some(Headline { title: "Scale ${kind_word(workload)} ${name.as_str()}?", place: place.clone() }),
+        _ => .None,
+    }
+}
+
+priv fn draw_confirm(s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    if s.pending is .Some(request) {
+        if headline(request) is .Some(head) {
+            v.overlay("confirm", dialog_box(th)) { v =>
+                v.text_untrusted(head.title, strong(th.title))
+                v.text_untrusted("namespace ${head.place.ns.as_str()}", pen(th.quiet))
+                v.text_untrusted("context ${head.place.context.as_str()}", pen(th.quiet))
+                v.text(" ")
+                v.text_untrusted(s.warning, pen(th.warn))
+                v.text(" ")
+                v.text(if s.warning_ready { "y confirm    n cancel" } else { "n cancel" }, pen(th.accent))
+            }
+        }
+    }
+}
+
+priv fn draw_scale(s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    if s.pending is .Some(.Scale { place: _, workload: _, name, replicas: _ }) {
+        v.overlay("scale", dialog_box(th)) { v =>
+            v.text_untrusted("Scale ${name.as_str()}", strong(th.title))
+            v.text("currently ${s.current_replicas} replicas", pen(th.quiet))
+            v.text(" ")
+            v.text("new count: ${s.input}█", pen(th.accent))
+        }
+    }
+}
+
+priv fn draw_help(mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let lines = [
+        "/               search every column",
+        "f  o            filter, sort",
+        "b               group pods by app",
+        "esc             undo the last of these, or go back",
+        "enter           open: cluster, workload, pod logs",
+        "p  c            in a log: previous run, container",
+        "space           everything the item can do",
+        "v               vitals: cpu, memory, limits, exits",
+        "y  D            view YAML, describe with events",
+        "d               delete pod",
+        "r  s            restart, scale a workload",
+        "t               themes",
+        "i               details, on wide terminals",
+        ":               go to any resource type",
+        ":ns <name>      switch namespace by name",
+        "c n 1 2 3, tab  contexts, namespaces, pods, ...",
+        "j k g G         move",
+        "q, ctrl-c       quit",
+    ]
+    v.overlay("help", dialog_box(th)) { v =>
+        v.text("Keys", strong(th.title))
+        for line in lines {
+            v.text(line, pen(th.text))
+        }
+    }
+}
+
+pub fn draw(mut s: State, mut v: tui.View<Msg>) {
+    let screen = v.height().to_u64()
+    let full = v.width().to_u64()
+    let base = base_mode(s)
+    let chrome = if base == Mode.Yaml { CHROME_ROWS } else if is_log(base) { LOG_CHROME_ROWS } else if base == Mode.Vitals { VITALS_CHROME_ROWS } else if base == Mode.Describe { DESCRIBE_CHROME_ROWS } else { LIST_CHROME_ROWS }
+    let height = if screen > chrome { screen - chrome } else { 1 }
+    s.page_size = height
+    if is_log(base) { settle_log(mut s.log, full, height) }
+    if base == Mode.Vitals { s.vitals_top = std.num.min(s.vitals_top, std.u64.saturating_sub(vitals_rows(s, full).len(), height)) }
+    if base == Mode.Describe { s.description.settle(std.num.max(std.u64.saturating_sub(full, 2), 1), height) }
+    keep_cursor_visible(mut s, height)
+    let theme = themed(v.theme(), s.look)
+    let given = v.swap_theme(theme.clone())
+    defer { let _ = v.swap_theme(move given) }
+    v.col(width: .Fill, height: .Fill, background: theme.base) { v =>
+        draw_header(s, full, mut v)
+        if is_log(base) {
+            draw_log(s.log, base == Mode.LogEntry, full, height, mut v)
+        } else if base == Mode.Vitals {
+            draw_vitals(s, full, height, mut v)
+        } else if base == Mode.Describe {
+            draw_description(s.description, height, mut v)
+        } else if base == Mode.Yaml {
+            v.text(" ")
+            draw_yaml(s, height, mut v)
+        } else {
+            draw_list(s, full, height, mut v)
+        }
+        draw_status(s, mut v)
+        draw_hints(s, full, mut v)
+    }
+    match s.mode {
+        .Confirm => draw_confirm(s, mut v),
+        .Scale => draw_scale(s, mut v),
+        .Help => draw_help(mut v),
+        .Menu => {
+            if s.menu is .Some(menu) { draw_menu(menu, full, screen, mut v) }
+        }
+        _ => {}
+    }
+}

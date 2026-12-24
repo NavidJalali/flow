@@ -1,0 +1,110 @@
+namespace flow
+
+priv fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in line.split(" ") {
+        out.push(part.clone())
+    }
+    out
+}
+
+priv fn joined(items: Vec<str>) -> str {
+    std.text.join(items, " ")
+}
+
+priv fn shop() -> Place fails { std.Malformed } {
+    Place { context: id.ContextName.parse("c1")?, ns: id.Namespace.parse("shop")? }
+}
+
+priv fn read_resource(input: str) -> str {
+    try { Resource.parse(input)?.kubectl() } catch { std.Malformed { .. } => "refused" }
+}
+
+test "parses a kubectl table by column position, keeping spaces inside cells" {
+    let text = "NAME    READY   STATUS             RESTARTS      AGE\napi-1   2/2     Running            0             3d\napi-2   1/2     CrashLoopBackOff   14 (5m ago)   3d\n"
+    let table = parse_table(text)
+    assert joined(table.columns) == "NAME READY STATUS RESTARTS AGE"
+    assert table.rows.len() == 2
+    assert table.rows[1].cells[0] == "api-2"
+    assert table.rows[1].cells[3] == "14 (5m ago)"
+    assert table.rows[1].cells[4] == "3d"
+}
+
+test "keeps empty cells and multi-word headers in their columns" {
+    let text = "NAME   NOMINATED NODE   AGE\nweb                     2d\n"
+    let table = parse_table(text)
+    assert table.columns[1] == "NOMINATED NODE"
+    assert table.rows[0].cells[1] == ""
+    assert table.rows[0].cells[2] == "2d"
+}
+
+test "no output is an empty table" {
+    let table = parse_table("")
+    assert table.columns.len() == 0
+    assert table.rows.len() == 0
+}
+
+test "expands short resource names" {
+    assert read_resource("po") == "pods"
+    assert read_resource("deploy") == "deployments"
+    assert read_resource("sts") == "statefulsets"
+    assert read_resource("ns") == "namespaces"
+    assert read_resource("certificates.cert-manager.io") == "certificates.cert-manager.io"
+    assert read_resource("pods,secrets") == "refused"
+}
+
+test "only deployments and stateful sets count as workloads" {
+    assert Resource.parse("deploy")?.workload() is .Some(.Deployment)
+    assert Resource.parse("sts")?.workload() is .Some(.StatefulSet)
+    assert Resource.parse("pods")?.workload() is .None
+    assert Resource.parse("svc")?.workload() is .None
+}
+
+test "every cluster command pins the context and namespace" {
+    let target = Target { place: shop()?, resource: .Pods }
+    assert joined(rows_args(target)) == "--context c1 --request-timeout=15s -n shop get pods --show-labels"
+    assert joined(owned_pods_args(shop()?, "app=api")) == "--context c1 --request-timeout=15s -n shop get pods --selector=app=api --show-labels"
+    let deployments = Target { place: shop()?, resource: .Deployments }
+    assert joined(rows_args(deployments)) == "--context c1 --request-timeout=15s -n shop get deployments"
+    assert joined(yaml_args(target, object("api-1")?)) == "--context c1 --request-timeout=15s -n shop get pods api-1 -o yaml"
+    assert joined(delete_pod_args(shop()?, object("api-1")?)) == "--context c1 --request-timeout=15s -n shop delete pods api-1 --wait=false"
+}
+
+test "restart and scale address the workload by type and name" {
+    let restart = joined(restart_args(shop()?, .Deployment, object("api")?))
+    assert restart == "--context c1 --request-timeout=15s -n shop rollout restart deployments/api"
+    let scale = joined(scale_args(shop()?, .StatefulSet, object("db")?, 5))
+    assert scale == "--context c1 --request-timeout=15s -n shop scale statefulsets/db --replicas=5"
+}
+
+test "splits command output into trimmed non-empty lines" {
+    let names = lines_of("namespace/default\nnamespace/shop\n\n", "namespace/")
+    assert joined(names) == "default shop"
+    assert lines_of("", "").len() == 0
+}
+
+test "the warning for a pod depends on who owns it" {
+    assert owner_note(parse_owner("ReplicaSet/api-7d9f")).contains("replacement")
+    assert owner_note(parse_owner("StatefulSet/db")).contains("replacement")
+    assert owner_note(parse_owner("/")).contains("NOT come back")
+    assert owner_note(parse_owner("Job/nightly")).contains("Job/nightly")
+    assert owner_note(.Unknown).contains("may not")
+}
+
+priv fn selector_of(json: str) -> str {
+    try { label_selector(json)? } catch { std.Malformed { .. } => "refused" }
+}
+
+test "turns a workload selector into kubectl's syntax" {
+    assert selector_of(r#"{"matchLabels":{"app":"api","tier":"web"}}"#) == "app=api,tier=web"
+    let expressions = r#"{"matchExpressions":[{"key":"tier","operator":"In","values":["web","worker"]},{"key":"env","operator":"NotIn","values":["dev"]},{"key":"app","operator":"Exists"},{"key":"legacy","operator":"DoesNotExist"}]}"#
+    assert selector_of(expressions) == "tier in (web,worker),env notin (dev),app,!legacy"
+}
+
+test "a selector that would match every pod is refused" {
+    assert selector_of("{}") == "refused"
+    assert selector_of(r#"{"matchLabels":{}}"#) == "refused"
+    assert selector_of("") == "refused"
+    assert selector_of("map[app:api]") == "refused"
+    assert selector_of(r#"{"matchExpressions":[{"key":"a","operator":"Near","values":["b"]}]}"#) == "refused"
+}

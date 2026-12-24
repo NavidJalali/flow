@@ -1,0 +1,460 @@
+/// Draws the list: its summary, what narrows it, the rows, and the details of
+/// the selected one. Only what is on screen is ever measured or drawn.
+namespace flow
+
+/// Rows around the list: header, summary, narrowing, titles, status and hints.
+const LIST_CHROME_ROWS: u64 = 6
+
+/// Terminals at least this wide have room for the details beside the list.
+const DETAILS_MIN_WIDTH: u64 = 140
+const DETAILS_WIDTH: u64 = 42
+const FIELD_NAME_WIDTH: u64 = 12
+
+/// The cursor and the mark of what is in use, before the first column.
+const MARKER_WIDTH: u64 = 2
+
+/// Scrolls only as far as the cursor needs.
+priv fn keep_cursor_visible(mut s: State, height: u64) {
+    let last_top = std.u64.saturating_sub(s.lines.len(), height)
+    if s.cursor < s.top { s.top = s.cursor }
+    if s.cursor >= s.top + height { s.top = s.cursor + 1 - height }
+    if s.top > last_top { s.top = last_top }
+}
+
+priv fn health_pen(th: tui.Theme, health: Health) -> tui.InkPen {
+    match health {
+        .Failing => th.danger,
+        .Starting => th.warn,
+        .Healthy => th.ok,
+        .Finished => th.quiet,
+        .Unknown => th.text,
+    }
+}
+
+/// `34 pods`, in words for the types flow knows.
+priv fn counted(page: Page, count: u64) -> str {
+    let one = match page {
+        .Contexts => "context",
+        .Of { resource } => match resource {
+            .Namespaces => "namespace",
+            .Pods => "pod",
+            .PodsOf { .. } => "pod",
+            .Deployments => "deployment",
+            .StatefulSets => "stateful set",
+            .Custom { .. } => "item",
+        },
+    }
+    if count == 1 { one } else { "${one}s" }
+}
+
+priv fn draw_count(count: u64, health: Health, word: str, mut v: tui.View<Msg>) {
+    if count == 0 { return }
+    let ink = health_pen(v.theme(), health)
+    v.text("${health_symbol(health)} $count $word", pen(ink))
+}
+
+priv fn draw_summary(s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row(width: .Fill, height: .fixed(1), gap: 3, padding: .x(1)) { v =>
+        if s.entries.is_empty() { return }
+        let total = s.entries.len()
+        let count = if s.matched == total { "$total" } else { "${s.matched} of $total" }
+        v.text("$count ${counted(s.page, total)}", strong(th.title))
+        if is_judged(s.page) {
+            draw_count(s.tally.failing, .Failing, "failing", mut v)
+            draw_count(s.tally.starting, .Starting, "starting", mut v)
+            draw_count(s.tally.healthy, .Healthy, "healthy", mut v)
+            draw_count(s.tally.finished, .Finished, "finished", mut v)
+            draw_count(s.tally.unknown, .Unknown, "unknown", mut v)
+        }
+    }
+}
+
+pub fn health_word(health: Health) -> str {
+    match health {
+        .Failing => "failing",
+        .Starting => "starting",
+        .Healthy => "healthy",
+        .Finished => "finished",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn filter_text(filter: Filter) -> str {
+    match filter {
+        .OfHealth { health } => "health: ${health_word(health)}",
+        .OfApp { app } => match app {
+            .Some(name) => "app: ${name.as_str()}",
+            .None => "app: other",
+        },
+        .Restarted => "has restarted",
+        .NearMemoryLimit => "near memory limit",
+        .NoMemoryLimit => "no memory limit",
+    }
+}
+
+pub fn sort_title(by: SortBy) -> str {
+    match by {
+        .AsListed => "as listed",
+        .Name => "name",
+        .App => "app",
+        .Health => "health",
+        .Ready => "ready",
+        .Cpu => "cpu",
+        .Memory => "memory",
+        .Restarts => "restarts",
+        .Age => "age",
+        .Column { title } => title.clone(),
+    }
+}
+
+priv fn step_text(s: State, step: Step) -> str {
+    match step {
+        .Search => "search: ${s.narrowing.search}",
+        .Filtered { filter } => filter_text(filter),
+        .Sorted => "sort: ${sort_title(s.narrowing.sort.by)} ${if s.narrowing.sort.reversed { "↓" } else { "↑" }}",
+        .Grouped => "by app",
+    }
+}
+
+/// Everything that is not the default, so that nothing goes missing unseen.
+priv fn draw_narrowing(s: State, width: u64, mut v: tui.View<Msg>) {
+    let chips: Vec<str> = []
+    for step in s.narrowing.steps {
+        chips.push(step_text(s, step))
+    }
+    draw_chips(chips, width, mut v)
+}
+
+priv fn draw_chips(chips: Vec<str>, width: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row(width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { v =>
+        if chips.is_empty() { return }
+        let way_out = "esc removes last"
+        let room = std.u64.saturating_sub(width, text_width(way_out) + 9)
+        let used: u64 = 0
+        for i in 0..chips.len() {
+            let chip = ui.tokens.fit("[${clean(chips[i])}]", 40, .Right)
+            let wide = text_width(chip) + 1
+            if used > 0 && used + wide > room {
+                v.text("+${chips.len() - i}", strong(th.accent))
+                break
+            }
+            used += wide
+            v.text(chip, pen(th.accent))
+        }
+        v.text(" $way_out", pen(th.quiet))
+    }
+}
+
+priv fn lowered(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Marks the bytes of `text` that `word` matched: a run of them if there is
+/// one, or else the first ones that spell it out.
+priv fn mark_word(text: str, word: str, mut marks: Vec<bool>) {
+    if word.len() > text.len() { return }
+    for start in 0..text.len() - word.len() + 1 {
+        let same: u64 = 0
+        while same < word.len() && lowered(text.byte(start + same)) == lowered(word.byte(same)) {
+            same += 1
+        }
+        if same == word.len() {
+            for i in start..start + same {
+                marks[i] = true
+            }
+            return
+        }
+    }
+    let spots: Vec<u64> = []
+    for i in 0..text.len() {
+        if spots.len() == word.len() { break }
+        if lowered(text.byte(i)) == lowered(word.byte(spots.len())) { spots.push(i) }
+    }
+    if spots.len() < word.len() { return }
+    for spot in spots {
+        marks[spot] = true
+    }
+}
+
+/// Text with the searched words standing out.
+priv fn draw_matched(raw: str, words: Vec<str>, options: tui.TextOptions, mut v: tui.View<Msg>) {
+    let text = clean(raw)
+    if words.is_empty() {
+        v.text(text, options)
+        return
+    }
+    let marks: Vec<bool> = Vec.filled(text.len(), false)
+    for word in words {
+        mark_word(text, word, mut marks)
+    }
+    let accent = v.theme().accent.foreground
+    v.rich(options) { v =>
+        let start: u64 = 0
+        for i in 1..text.len() + 1 {
+            if i < text.len() && (marks[i] == marks[start] || !text.is_char_boundary(i)) { continue }
+            v.span(text[start..i].clone(), tui.Style {
+                foreground: if marks[start] { accent } else { options.foreground },
+                background: options.background,
+                attributes: options.attributes,
+                bold: options.bold || marks[start],
+                underline: marks[start],
+            })
+            start = i
+            if i == text.len() { break }
+        }
+    }
+}
+
+/// Coloured by the fullest container: that one is killed, or slowed down.
+priv fn use_pen(th: tui.Theme, g: Gauge, warning: u64, alarm: u64) -> tui.InkPen {
+    if g.used is .None { return th.faint }
+    match g.fullest {
+        .Some(percent) => if percent >= alarm { th.danger } else if percent >= warning { th.warn } else { th.ok },
+        .None => th.text,
+    }
+}
+
+priv fn column_pen(th: tui.Theme, entry: Entry, column: Column) -> tui.InkPen {
+    match column {
+        .Name => th.title,
+        .Health => match entry.condition {
+            .Some(condition) => health_pen(th, condition.health),
+            .None => th.quiet,
+        },
+        .Ready => match entry.condition {
+            .Some(condition) => health_pen(th, condition.health),
+            .None => th.quiet,
+        },
+        .Cpu => use_pen(th, entry.cpu, CPU_WARNING, std.u64.MAX),
+        .Memory => use_pen(th, entry.memory, MEMORY_WARNING, MEMORY_ALARM),
+        .Restarts => match entry.restarts {
+            .Some(restarts) => if restarts.count > 0 { th.warn } else { th.faint },
+            .None => th.faint,
+        },
+        .App => th.link,
+        .Age => th.quiet,
+        .Other { .. } => th.text,
+    }
+}
+
+priv fn draw_item(s: State, entry: Entry, columns: Vec<Fitted>, words: Vec<str>, selected: bool, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let background = if selected { th.selected } else { tui.Color {} }
+    let used = is_in_use(s, entry)
+    v.row(width: .Fill, height: .fixed(1), gap: COLUMN_GAP.to_u8(), background: background) { v =>
+        // The bar is the cursor; the dot marks the context or namespace in use.
+        let marker = if selected && used { "▌●" } else if selected { "▌ " } else if used { " ●" } else { "  " }
+        v.text(marker, tui.TextOptions { foreground: th.accent.foreground, background, width: .fixed(2) })
+        for i in 0..columns.len() {
+            let ink = column_pen(th, entry, columns[i].column)
+            let text = cell_text(s.table, entry, columns[i].column)
+            let shown = if i == 0 {
+                let indent = if s.narrowing.by_app { "  " } else { "" }
+                "$indent${ui.tokens.fit(text, std.u64.saturating_sub(columns[i].width, indent.len()), .Middle)}"
+            } else { ui.tokens.fit(text, columns[i].width, .Right) }
+            draw_matched(shown, words, tui.TextOptions {
+                foreground: ink.foreground,
+                attributes: ink.attributes,
+                background,
+                bold: selected && i == 0,
+                width: .fixed(columns[i].width.to_u16()),
+            }, mut v)
+        }
+    }
+}
+
+priv fn group_name(app: Option<id.AppName>) -> str {
+    match app {
+        .Some(name) => name.as_str(),
+        .None => "Other",
+    }
+}
+
+priv fn draw_heading(s: State, line: Line, selected: bool, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let background = if selected { th.selected } else { tui.Color {} }
+    if line is .Heading { app, total, failing, folded } {
+        v.row(width: .Fill, height: .fixed(1), gap: 2, background: background) { v =>
+            v.text(if selected { "▌ " } else { "  " }, tui.TextOptions { foreground: th.accent.foreground, background, width: .fixed(2) })
+            let mark = if folded { "▸" } else { "▾" }
+            v.text_untrusted("$mark ${group_name(app)}", tui.TextOptions { foreground: th.link.foreground, background, bold: true })
+            v.text("$total ${counted(s.page, total)}", tui.TextOptions { foreground: th.quiet.foreground, background })
+            if failing > 0 {
+                v.text("✖ $failing failing", tui.TextOptions { foreground: th.danger.foreground, background })
+            }
+        }
+    }
+}
+
+priv fn draw_titles(s: State, columns: Vec<Fitted>, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row(width: .Fill, height: .fixed(1), gap: COLUMN_GAP.to_u8()) { v =>
+        v.text("  ", width: .fixed(2))
+        for fitted in columns {
+            let sorted = sort_of(s.table, fitted.column) == s.narrowing.sort.by
+            let arrow = if !sorted { "" } else if s.narrowing.sort.reversed { " ↓" } else { " ↑" }
+            let ink = if sorted { th.accent } else { th.quiet }
+            v.text_untrusted("${column_title(s.table, fitted.column)}$arrow", tui.TextOptions {
+                foreground: ink.foreground,
+                bold: true,
+                width: .fixed(fitted.width.to_u16()),
+            })
+        }
+    }
+}
+
+/// Says why there is nothing to see, and what to do about it.
+priv fn draw_nothing(s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.col(width: .Fill, height: .Fill, padding: .x(3)) { v =>
+        v.text(" ")
+        if !s.fetch_error.is_empty() && s.entries.is_empty() {
+            v.text("✖ Could not list ${page_label(s.page)}", strong(th.danger))
+            v.text_untrusted(s.fetch_error, tui.TextOptions { foreground: th.text.foreground, width: .Fill, wrap: true })
+            v.text("Trying again every 2 seconds.", pen(th.quiet))
+            if s.page is .Of(.Namespaces) {
+                v.text("If you may not list namespaces, type :ns <name> to switch.", pen(th.quiet))
+            }
+        } else if !s.loaded {
+            v.text(if s.place is .None && !(s.page is .Contexts) { "Connecting..." } else { "Loading ${page_label(s.page)}..." }, pen(th.quiet))
+        } else if s.entries.is_empty() {
+            let where_to = match s.place {
+                .Some(place) => " in ${place.ns.as_str()}",
+                .None => "",
+            }
+            let inside = if s.page is .Contexts || s.page is .Of(.Namespaces) { "" } else { where_to }
+            v.text_untrusted("No ${page_label(s.page)}$inside.", pen(th.title))
+            v.text("Press : to look at something else.", pen(th.quiet))
+        } else {
+            v.text("Nothing matches. esc removes the last filter.", pen(th.title))
+        }
+    }
+}
+
+/// Draws a name and its value over as many rows as it needs, up to `room`, and
+/// answers how many it took.
+priv fn draw_field(name: str, value: str, room: u64, mut v: tui.View<Msg>) -> u64 {
+    let th = v.theme()
+    let across = DETAILS_WIDTH - 2 - FIELD_NAME_WIDTH - 1
+    let text = ui.tokens.fit(clean(value), across * room, .Right)
+    let pieces = pieces_of(text, across)
+    for i in 0..pieces.len() {
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text(if i == 0 { ui.tokens.fit(clean(name), FIELD_NAME_WIDTH, .Right) } else { "" },
+                tui.TextOptions { foreground: th.quiet.foreground, width: .fixed(FIELD_NAME_WIDTH.to_u16()) })
+            v.text(pieces[i], pen(th.text))
+        }
+    }
+    pieces.len()
+}
+
+/// `text` cut into rows of at most `across` cells, at least one.
+priv fn pieces_of(text: str, across: u64) -> Vec<str> {
+    let pieces: Vec<str> = []
+    let piece = ""
+    for c in text.chars() {
+        let longer = piece.clone()
+        std.text.push_scalar(mut longer, c)
+        if text_width(longer) > across && !piece.is_empty() {
+            pieces.push(piece.clone())
+            piece = ""
+            std.text.push_scalar(mut piece, c)
+        } else {
+            piece = longer
+        }
+    }
+    pieces.push(piece)
+    pieces
+}
+
+/// What the list has no room for: the full name, every column, and the labels.
+priv fn draw_details(s: State, height: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.col(width: .fixed(DETAILS_WIDTH.to_u16()), height: .Fill, padding: .x(1), clip: true) { v =>
+        let i = match s.selected_entry() {
+            .Some(found) => found,
+            .None => return,
+        }
+        v.text_untrusted(s.entries[i].name, tui.TextOptions { foreground: th.title.foreground, bold: true, width: .Fill, wrap: true })
+        // The name wraps to as many rows as it needs.
+        let name_rows = text_width(s.entries[i].name) / (DETAILS_WIDTH - 2) + 1
+        let room = std.u64.saturating_sub(height, name_rows)
+        if s.entries[i].condition is .Some(condition) {
+            if is_judged(s.page) && room > 0 {
+                v.text_untrusted("${health_symbol(condition.health)} ${condition.words}", pen(health_pen(th, condition.health)))
+            }
+        }
+        let used: u64 = 1
+        let row = s.entries[i].row
+        for c in 0..s.table.columns.len() {
+            if used >= room { return }
+            if s.table.columns[c] == "NAME" || s.table.columns[c] == "LABELS" { continue }
+            used += draw_field(s.table.columns[c], s.table.rows[row].cells[c], room - used, mut v)
+        }
+        if s.metrics.of(s.entries[i].name) is .Some(vitals) {
+            if shows_pods(s) && used + 6 < room {
+                v.text(" ")
+                v.text("Vitals", strong(th.accent))
+                used += 2 + draw_short_vitals(s.entries[i], vitals, mut v)
+            }
+        }
+        if s.selected is .Some(on) {
+            let actions = actions_for(s.page, on)
+            if used + 2 + actions.len() < room {
+                v.text(" ")
+                v.text("Actions", strong(th.accent))
+                for each in actions {
+                    let _ = draw_field(each.key_name, each.label, 1, mut v)
+                }
+                used += 2 + actions.len()
+            }
+        }
+        if column_index(s.table, "LABELS") is .Some(c) {
+            if used + 2 >= room || s.table.rows[row].cells[c] == "<none>" { return }
+            v.text(" ")
+            v.text("Labels", strong(th.accent))
+            used += 2
+            for label in s.table.rows[row].cells[c].split(",") {
+                if used >= room { return }
+                v.text_untrusted(ui.tokens.fit(clean(label), DETAILS_WIDTH - 2, .Middle), pen(th.quiet))
+                used += 1
+            }
+        }
+    }
+}
+
+priv fn draw_rows(s: State, width: u64, height: u64, mut v: tui.View<Msg>) {
+    let words = search_words(s.narrowing.search)
+    let offered: Vec<Fitted> = []
+    for fitted in s.columns {
+        // The headings say it already.
+        if s.narrowing.by_app && fitted.column == Column.App { continue }
+        offered.push(fitted)
+    }
+    if s.narrowing.by_app && !offered.is_empty() { offered[0].width += 2 }
+    let columns = fit_columns(offered, std.u64.saturating_sub(width, MARKER_WIDTH + COLUMN_GAP))
+    v.col(width: .fixed(width.to_u16()), height: .Fill) { v =>
+        draw_titles(s, columns, mut v)
+        for i in s.top..s.lines.len() {
+            if i - s.top >= height { break }
+            match s.lines[i] {
+                .Heading { .. } => draw_heading(s, s.lines[i], i == s.cursor, mut v),
+                .Item { entry } => draw_item(s, s.entries[entry], columns, words, i == s.cursor, mut v),
+            }
+        }
+    }
+}
+
+pub fn draw_list(s: State, width: u64, height: u64, mut v: tui.View<Msg>) {
+    draw_summary(s, mut v)
+    draw_narrowing(s, width, mut v)
+    if s.lines.is_empty() {
+        draw_nothing(s, mut v)
+        return
+    }
+    let detailed = s.details_open && width >= DETAILS_MIN_WIDTH
+    v.row(width: .Fill, height: .Fill) { v =>
+        draw_rows(s, if detailed { width - DETAILS_WIDTH } else { width }, height, mut v)
+        if detailed { draw_details(s, height + 1, mut v) }
+    }
+}

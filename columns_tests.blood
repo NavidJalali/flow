@@ -1,0 +1,36 @@
+namespace flow
+
+priv fn titles(text: str, resource: Resource, available: u64) -> str {
+    let table = parse_table(text)
+    let entries = read_entries(table, .Some(resource.clone()))
+    let out: Vec<str> = []
+    for fitted in fit_columns(measure_columns(table, entries, .Some(resource.clone())), available) {
+        out.push("${column_title(table, fitted.column)}:${fitted.width}")
+    }
+    std.text.join(out, " ")
+}
+
+test "pods show what matters, and everything else stays out of the list" {
+    let text = "NAME    READY   STATUS    RESTARTS   AGE   LABELS\nweb-1   1/1     Running   0          3d    app=web\n"
+    assert titles(text, .Pods, 100) == "NAME:6 APP:5 HEALTH:9 CPU:5 MEMORY:8 RESTARTS:10 AGE:5"
+}
+
+test "unknown types keep their own columns, losing the last ones first" {
+    let text = "NAME   TYPE        PORTS\napi    ClusterIP   80/TCP\n"
+    let services = try { Resource.parse("svc")? } catch { std.Malformed { .. } => Resource.Pods }
+    assert titles(text, services, 100) == "NAME:6 TYPE:9 PORTS:7"
+    assert titles(text, services, 20) == "NAME:6 TYPE:9"
+}
+
+test "a long name is shortened only once nothing else can go" {
+    let text = "NAME                                       STATUS   AGE\na-namespace-with-forty-characters-in-it-1  Active   3d\n"
+    assert titles(text, .Namespaces, 80) == "NAME:41 HEALTH:8 AGE:5"
+    assert titles(text, .Namespaces, 40) == "NAME:30 HEALTH:8"
+}
+
+priv const EVENTS: str = "LAST SEEN   TYPE      REASON    OBJECT               MESSAGE\n5m          Warning   BackOff   pod/api-7d9f-9mztr   Back-off restarting failed container app in pod api-7d9f-9mztr_shop(0a1b2c3d-1111-2222-3333-444455556666) and it goes on until THE-END\n"
+
+test "a long message is shortened, not dropped" {
+    let events = try { Resource.parse("events")? } catch { std.Malformed { .. } => Resource.Pods }
+    assert titles(EVENTS, events, 100) == "LAST SEEN:11 TYPE:7 REASON:8 OBJECT:18 MESSAGE:48"
+}

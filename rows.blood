@@ -1,0 +1,275 @@
+/// Reads kubectl's text table into typed entries: health, durations and counts
+/// that can be compared, instead of words that only look alike.
+namespace flow
+
+/// How an item is doing, worst first.
+@derive(std.Eq, std.Show, Copy)
+pub enum Health {
+    Failing
+    Starting
+    Healthy
+    Finished
+    Unknown
+}
+
+@derive(std.Eq)
+pub struct Condition {
+    health: Health
+    words: str
+}
+
+@derive(std.Eq, Copy)
+pub struct Age { seconds: u64 }
+
+@derive(std.Eq)
+pub struct Restarts {
+    count: u64
+    /// When the last one was, such as `5m ago`, or empty.
+    last: str
+}
+
+@derive(std.Eq, Copy)
+pub struct Replicas {
+    ready: u64
+    wanted: u64
+}
+
+/// One row, understood. A field is `None` where the table does not say.
+pub struct Entry {
+    /// Its index in `Table.rows`.
+    row: u64
+    name: str
+    app: Option<id.AppName>
+    condition: Option<Condition>
+    replicas: Option<Replicas>
+    restarts: Option<Restarts>
+    age: Option<Age>
+    cpu: Gauge
+    memory: Gauge
+    /// Known to have a container without a memory limit.
+    unlimited: bool
+}
+
+/// Larger counts are nonsense, and refusing them keeps the sums from overflowing.
+const MAX_AGE_COUNT: u64 = 1_000_000_000
+
+priv fn unit_seconds(unit: u8) -> u64 fails { std.Malformed } {
+    if unit == 's' { return 1 }
+    if unit == 'm' { return 60 }
+    if unit == 'h' { return 3600 }
+    if unit == 'd' { return 86400 }
+    if unit == 'y' { return 31536000 }
+    fail std.Malformed { at: 0 }
+}
+
+/// Reads kubectl's durations, such as `45s`, `3d4h` and `2y10d`.
+pub fn Age.parse(text: str) -> Age fails { std.Malformed } {
+    let seconds: u64 = 0
+    let count: u64 = 0
+    let digits: u64 = 0
+    if text.is_empty() { fail std.Malformed { at: 0 } }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' {
+            count = count * 10 + (b - '0').to_u64()
+            digits += 1
+            if count > MAX_AGE_COUNT { fail std.Malformed { at: i } }
+        } else {
+            if digits == 0 { fail std.Malformed { at: i } }
+            seconds += count * unit_seconds(b)?
+            count = 0
+            digits = 0
+        }
+    }
+    if digits > 0 { fail std.Malformed { at: text.len() } }
+    Age { seconds }
+}
+
+priv fn count_of(text: str) -> u64 fails { std.Malformed } {
+    try { std.num.parse_u64(text)? } catch {
+        std.Overflow { .. } => fail std.Malformed { at: 0 },
+        std.Malformed { at } => fail std.Malformed { at },
+    }
+}
+
+/// Reads `14 (5m ago)`, or just `0`.
+pub fn Restarts.parse(text: str) -> Restarts fails { std.Malformed } {
+    let open = text.find(" (") catch { std.NotFound => return Restarts { count: count_of(text)?, last: "" } }
+    let count = count_of(text[0..open].clone())?
+    let rest: str = text[open + 2..].clone()
+    Restarts { count, last: rest.replace(")", "") }
+}
+
+priv fn read_replicas(text: str) -> Option<Replicas> {
+    let parts = text.split("/")
+    if parts.len() != 2 { return .None }
+    try { .Some(Replicas { ready: count_of(parts[0])?, wanted: count_of(parts[1])? }) } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn failing(words: str) -> Condition { Condition { health: .Failing, words: words.clone() } }
+priv fn starting(words: str) -> Condition { Condition { health: .Starting, words: words.clone() } }
+
+priv fn known_failure(status: str) -> Option<Condition> {
+    if status == "CrashLoopBackOff" { return .Some(failing("crash looping")) }
+    if status == "ImagePullBackOff" || status == "ErrImagePull" { return .Some(failing("cannot pull image")) }
+    if status == "OOMKilled" { return .Some(failing("out of memory")) }
+    if status == "Error" { return .Some(failing("error")) }
+    if status == "Evicted" { return .Some(failing("evicted")) }
+    if status == "CreateContainerConfigError" { return .Some(failing("bad config")) }
+    if status == "CreateContainerError" { return .Some(failing("cannot create container")) }
+    if status == "RunContainerError" || status == "ContainerCannotRun" { return .Some(failing("cannot run container")) }
+    if status == "InvalidImageName" { return .Some(failing("bad image name")) }
+    if status == "StartError" { return .Some(failing("cannot start")) }
+    if status == "ContainerStatusUnknown" { return .Some(failing("container lost")) }
+    if status == "Failed" { return .Some(failing("failed")) }
+    if status.starts_with("ExitCode:") { return .Some(failing(status.replace("ExitCode:", "exit code "))) }
+    if status.starts_with("Signal:") { return .Some(failing(status.replace("Signal:", "signal "))) }
+    .None
+}
+
+/// Puts a STATUS in plain words. One that is not known is shown as it came.
+pub fn condition_of(status: str, ready: Option<Replicas>) -> Condition {
+    if status == "Running" {
+        if ready is .Some(replicas) {
+            if replicas.ready < replicas.wanted { return starting("${replicas.ready} of ${replicas.wanted} ready") }
+        }
+        return Condition { health: .Healthy, words: "running" }
+    }
+    if known_failure(status) is .Some(condition) { return condition.clone() }
+    if status.starts_with("Init:") {
+        let inner = status[5..].clone()
+        if known_failure(inner) is .Some(condition) { return condition.clone() }
+        if inner == "PodInitializing" || read_replicas(inner) is .Some(_) { return starting("starting") }
+    }
+    if status == "ContainerCreating" || status == "PodInitializing" { return starting("starting") }
+    if status == "Pending" { return starting("pending") }
+    if status == "Terminating" { return starting("stopping") }
+    if status == "Completed" || status == "Succeeded" { return Condition { health: .Finished, words: "completed" } }
+    if status == "Active" { return Condition { health: .Healthy, words: "active" } }
+    if status == "Bound" { return Condition { health: .Healthy, words: "bound" } }
+    Condition { health: .Unknown, words: status.clone() }
+}
+
+priv fn workload_condition(replicas: Replicas) -> Condition {
+    if replicas.wanted == 0 { return Condition { health: .Finished, words: "scaled to zero" } }
+    if replicas.ready >= replicas.wanted { return Condition { health: .Healthy, words: "all ready" } }
+    if replicas.ready == 0 { return failing("none ready") }
+    starting("${replicas.ready} of ${replicas.wanted} ready")
+}
+
+priv fn label_of(labels: str, key: str) -> Option<str> {
+    let prefix = "$key="
+    for label in labels.split(",") {
+        if label.starts_with(prefix) && label.len() > prefix.len() { return .Some(label[prefix.len()..].clone()) }
+    }
+    .None
+}
+
+/// The name of the workload that made the pod, going by what its controller
+/// added to the name.
+priv fn controller_app(labels: str, pod: str) -> Option<str> {
+    if label_of(labels, "pod-template-hash") is .Some(hash) {
+        let marker = "-$hash-"
+        if pod.contains(marker) { return .Some(pod.split(marker)[0].clone()) }
+    }
+    if label_of(labels, "statefulset.kubernetes.io/pod-name") is .Some(_) {
+        let parts = pod.split("-")
+        let last = parts[parts.len() - 1].len()
+        if last < pod.len() { return .Some(pod[0..pod.len() - last - 1].clone()) }
+    }
+    for key in ["batch.kubernetes.io/job-name", "job-name", "app.kubernetes.io/name", "app"] {
+        if label_of(labels, key) is .Some(value) { return .Some(value.clone()) }
+    }
+    .None
+}
+
+pub fn app_of(labels: str, pod: str) -> Option<id.AppName> {
+    match controller_app(labels, pod) {
+        .Some(raw) => match try id.AppName.parse(raw) {
+            .Ok(app) => .Some(app.clone()),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn column_index(table: Table, title: str) -> Option<u64> {
+    for i in 0..table.columns.len() {
+        if table.columns[i] == title { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cell_at(row: Row, column: Option<u64>) -> Option<str> {
+    match column {
+        .Some(i) => .Some(row.cells[i].clone()),
+        .None => .None,
+    }
+}
+
+/// `resource` is `None` for the kubeconfig's contexts.
+pub fn read_entries(table: Table, resource: Option<Resource>) -> Vec<Entry> {
+    let judged = match resource {
+        .Some(kind) => kind.is_pods() || kind is .Namespaces,
+        .None => false,
+    }
+    let is_workload = match resource {
+        .Some(kind) => kind.workload().is_some(),
+        .None => false,
+    }
+    let name_at = column_index(table, "NAME")
+    let status_at = column_index(table, "STATUS")
+    let ready_at = column_index(table, "READY")
+    let restarts_at = column_index(table, "RESTARTS")
+    let age_at = column_index(table, "AGE")
+    let labels_at = column_index(table, "LABELS")
+    let entries: Vec<Entry> = Vec.with_capacity(table.rows.len())
+    for i in 0..table.rows.len() {
+        let name = cell_at(table.rows[i], name_at) ?? ""
+        let replicas: Option<Replicas> = match cell_at(table.rows[i], ready_at) {
+            .Some(text) => read_replicas(text),
+            .None => .None,
+        }
+        let condition: Option<Condition> = match cell_at(table.rows[i], status_at) {
+            .Some(status) => .Some(if judged { condition_of(status, replicas) } else { Condition { health: .Unknown, words: status.clone() } }),
+            .None => match replicas {
+                .Some(counts) => if is_workload { .Some(workload_condition(counts)) } else { .None },
+                .None => .None,
+            },
+        }
+        let restarts: Option<Restarts> = match cell_at(table.rows[i], restarts_at) {
+            .Some(text) => (try Restarts.parse(text)).ok(),
+            .None => .None,
+        }
+        let age: Option<Age> = match cell_at(table.rows[i], age_at) {
+            .Some(text) => (try Age.parse(text)).ok(),
+            .None => .None,
+        }
+        let app: Option<id.AppName> = match cell_at(table.rows[i], labels_at) {
+            .Some(labels) => app_of(labels, name),
+            .None => .None,
+        }
+        entries.push(Entry { row: i, name, app, condition, replicas, restarts, age, cpu: Gauge.unknown(), memory: Gauge.unknown(), unlimited: false })
+    }
+    entries
+}
+
+/// Adds what is known of each pod's use and limits.
+pub fn attach_metrics(mut entries: Vec<Entry>, metrics: Metrics) {
+    for i in 0..entries.len() {
+        if metrics.pods.get_view(entries[i].name) is .Some(vitals) {
+            entries[i].cpu = vitals.cpu()
+            entries[i].memory = vitals.memory()
+            entries[i].unlimited = vitals.specified && entries[i].memory.limit is .None
+        }
+    }
+}
+
+/// A pod this full of memory, in percent of its limit, deserves a look.
+pub const MEMORY_WARNING: u64 = 75
+pub const MEMORY_ALARM: u64 = 90
+pub const CPU_WARNING: u64 = 90
+
+pub fn Entry.near_limit(e: Entry) -> bool { (e.memory.fullest ?? 0) >= MEMORY_WARNING }

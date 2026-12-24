@@ -1,0 +1,103 @@
+namespace flow
+
+test "flow starts in its own theme" {
+    assert State.new().look == Look.Blood
+}
+
+test "the screen is drawn in the chosen theme" {
+    let s = showing('1', PODS)?
+    s.look = .TokyoNightStorm
+    // Tokyo Night Storm's background, and its red, green and blue.
+    let ansi = drawn(mut s, 140, 20).ansi_str()
+    for color in ["48;2;36;40;59", "38;2;247;118;142", "38;2;158;206;106", "38;2;122;162;247"] {
+        assert ansi.contains(color)
+    }
+    s.look = .Blood
+    assert !drawn(mut s, 140, 20).ansi_str().contains("48;2;36;40;59")
+}
+
+test "terminals with few colours keep a theme made for them" {
+    let plain = tui.Theme.dark(.C16)
+    assert themed(plain, .Blood).base == plain.base
+    assert themed(plain, .Blood).danger == plain.danger
+    assert themed(tui.Theme.dark(.C256), .TokyoNightStorm).base == tui.Color.hex(0x24283b)
+}
+
+priv fn channel(hex: u32, shift: u32) -> f64 {
+    let c = ((hex >> shift) & 0xff).to_f64() / 255.0
+    // Close enough to the sRGB curve to compare colours by.
+    c * c * (0.77 + 0.23 * c)
+}
+
+priv fn brightness(hex: u32) -> f64 {
+    0.2126 * channel(hex, 16) + 0.7152 * channel(hex, 8) + 0.0722 * channel(hex, 0)
+}
+
+/// How far two colours stand apart, times ten: 10 is none, 210 is black on white.
+priv fn contrast(a: u32, b: u32) -> u64 {
+    let x = brightness(a) + 0.05
+    let y = brightness(b) + 0.05
+    (if x > y { x / y * 10.0 } else { y / x * 10.0 }).to_u64()
+}
+
+priv fn too_close(mut out: Vec<str>, look: Look, what: str, ink: u32, ground: u32, least: u64) {
+    let found = contrast(ink, ground)
+    if found < least { out.push("${look.title()} $what $found<$least") }
+}
+
+test "every theme can be read, also on the selected row and in menus" {
+    let bad: Vec<str> = []
+    for look in Look.all() {
+        let p = look.palette()
+        for ground in [("base", p.base), ("raised", p.raised), ("overlay", p.overlay), ("selected", p.selected)] {
+            let on = ground.0
+            let least: u64 = if on == "selected" { 30 } else { 40 }
+            too_close(mut bad, look, "title on $on", p.title, ground.1, least + 20)
+            too_close(mut bad, look, "text on $on", p.text, ground.1, least + 5)
+            too_close(mut bad, look, "quiet on $on", p.quiet, ground.1, least - 8)
+            too_close(mut bad, look, "accent on $on", p.accent, ground.1, least - 5)
+            too_close(mut bad, look, "link on $on", p.link, ground.1, least - 5)
+            too_close(mut bad, look, "ok on $on", p.ok, ground.1, least - 5)
+            too_close(mut bad, look, "warn on $on", p.warn, ground.1, least - 5)
+            too_close(mut bad, look, "danger on $on", p.danger, ground.1, least - 5)
+        }
+        too_close(mut bad, look, "faint on base", p.faint, p.base, 20)
+        too_close(mut bad, look, "selected row", p.selected, p.base, 12)
+    }
+    assert std.text.join(bad, "; ") == ""
+}
+
+priv fn apart(a: u32, b: u32) -> u64 {
+    let total: u64 = 0
+    for shift in [0u32, 8u32, 16u32] {
+        let x = ((a >> shift) & 0xff).to_u64()
+        let y = ((b >> shift) & 0xff).to_u64()
+        total += if x > y { x - y } else { y - x }
+    }
+    total
+}
+
+test "failing, starting, healthy and the cursor never look alike" {
+    let bad: Vec<str> = []
+    for look in Look.all() {
+        let p = look.palette()
+        let inks = [("danger", p.danger), ("warn", p.warn), ("ok", p.ok), ("accent", p.accent)]
+        for i in 0..inks.len() {
+            for j in i + 1..inks.len() {
+                if apart(inks[i].1, inks[j].1) < 70 { bad.push("${look.title()}: ${inks[i].0} and ${inks[j].0}") }
+            }
+        }
+    }
+    assert std.text.join(bad, "; ") == ""
+}
+
+test "every theme has its own name, which finds it again" {
+    let seen: Set<str> = Set.new()
+    for look in Look.all() {
+        assert seen.insert(look.title())
+        assert Look.named(look.title()) == Option<Look>.Some(look)
+    }
+    assert Look.all().len() >= 15
+    assert Look.named("nonsense") is .None
+    assert Look.named(" Blood\n") == Option<Look>.Some(.Blood)
+}

@@ -1,0 +1,185 @@
+namespace flow
+
+priv const FLEET: str = "NAME               READY   STATUS             RESTARTS      AGE   LABELS\nworker-0           1/1     Running            2 (1d ago)    12d   app=worker\napi-7d9f-9mztr     1/2     CrashLoopBackOff   14 (5m ago)   3d    app=api\napi-7d9f-2xkqp     2/2     Running            0             3d    app=api\nlone               1/1     Pending            0             5s    <none>\nbatch-x            0/1     Completed          0             2h    app=batch\n"
+
+priv fn arranged(n: Narrowing) -> Vec<str> {
+    let table = parse_table(FLEET)
+    let entries = read_entries(table, .Some(.Pods))
+    let out: Vec<str> = []
+    for line in arrange(table, entries, n) {
+        match line {
+            .Item { entry } => out.push(entries[entry].name.clone()),
+            .Heading { app, total, failing, folded } => {
+                let title = match app { .Some(name) => name.as_str(), .None => "Other" }
+                let mark = if folded { "+" } else { "" }
+                out.push("<$title $total/$failing$mark>")
+            }
+        }
+    }
+    out
+}
+
+priv fn shown(n: Narrowing) -> str { std.text.join(arranged(n), " ") }
+
+priv fn fresh() -> Narrowing { Narrowing.everything(.Name) }
+
+priv fn searching(text: str) -> str {
+    let n = fresh()
+    n.set_search(text)
+    shown(n)
+}
+
+priv fn app(name: str) -> Option<id.AppName> fails { std.Malformed } { .Some(id.AppName.parse(name)?) }
+
+test "everything is shown at first, by name and without headings" {
+    assert shown(fresh()) == "api-7d9f-2xkqp api-7d9f-9mztr batch-x lone worker-0"
+}
+
+test "search looks at names, plain words and kubectl's own words" {
+    assert searching("crash") == "api-7d9f-9mztr"
+    assert searching("crashloop") == "api-7d9f-9mztr"
+    assert searching("crash loop") == "api-7d9f-9mztr"
+    assert searching("api crash") == "api-7d9f-9mztr"
+    assert searching("API") == "api-7d9f-2xkqp api-7d9f-9mztr"
+    assert searching("wkr") == "worker-0"
+    assert searching("  ") == shown(fresh())
+}
+
+test "raw labels are not searched" {
+    assert searching("app=") == ""
+}
+
+test "filters of one kind widen, of different kinds narrow" {
+    let n = fresh()
+    n.toggle_filter(.OfHealth { health: .Failing })
+    assert shown(n) == "api-7d9f-9mztr"
+    n.toggle_filter(.OfHealth { health: .Healthy })
+    assert shown(n) == "api-7d9f-2xkqp api-7d9f-9mztr worker-0"
+    n.toggle_filter(.OfApp { app: app("api")? })
+    assert shown(n) == "api-7d9f-2xkqp api-7d9f-9mztr"
+    n.toggle_filter(.Restarted)
+    assert shown(n) == "api-7d9f-9mztr"
+    n.toggle_filter(.Restarted)
+    assert shown(n) == "api-7d9f-2xkqp api-7d9f-9mztr"
+}
+
+test "pods without an app can be filtered for" {
+    let n = fresh()
+    n.toggle_filter(.OfApp { app: .None })
+    assert shown(n) == "lone"
+}
+
+test "sorting uses real values, and again reverses" {
+    let n = fresh()
+    n.sort_by(.Age)
+    assert shown(n) == "lone batch-x api-7d9f-2xkqp api-7d9f-9mztr worker-0"
+    n.sort_by(.Age)
+    assert shown(n) == "worker-0 api-7d9f-2xkqp api-7d9f-9mztr batch-x lone"
+    n.sort_by(.Restarts)
+    assert shown(n) == "api-7d9f-2xkqp batch-x lone worker-0 api-7d9f-9mztr"
+    n.sort_by(.Health)
+    assert shown(n) == "api-7d9f-9mztr lone api-7d9f-2xkqp worker-0 batch-x"
+}
+
+test "missing values come last in both directions" {
+    let n = fresh()
+    n.sort_by(.App)
+    assert shown(n) == "api-7d9f-2xkqp api-7d9f-9mztr batch-x worker-0 lone"
+    n.sort_by(.App)
+    assert shown(n) == "worker-0 batch-x api-7d9f-2xkqp api-7d9f-9mztr lone"
+}
+
+test "a plain column sorts numbers as numbers" {
+    let table = parse_table("NAME   DATA\na      10\nb      9\nc      x\n")
+    let entries = read_entries(table, .Some(Resource.parse("cm")?))
+    let n = fresh()
+    n.sort_by(.Column { title: "DATA" })
+    let order: Vec<str> = []
+    for line in arrange(table, entries, n) {
+        if line is .Item { entry } { order.push(entries[entry].name.clone()) }
+    }
+    assert std.text.join(order, "") == "bac"
+}
+
+test "grouping keeps every item, with other last" {
+    let n = fresh()
+    n.toggle_grouping()
+    assert shown(n) == "<api 2/1> api-7d9f-2xkqp api-7d9f-9mztr <batch 1/0> batch-x <worker 1/0> worker-0 <Other 1/0> lone"
+}
+
+test "folding hides only that group's items, until a search matches them" {
+    let n = fresh()
+    n.toggle_grouping()
+    n.toggle_fold(app("api")?)
+    assert shown(n) == "<api 2/1+> <batch 1/0> batch-x <worker 1/0> worker-0 <Other 1/0> lone"
+    n.set_search("9mz")
+    assert shown(n) == "<api 1/1> api-7d9f-9mztr"
+    n.set_search("")
+    n.toggle_fold(app("api")?)
+    assert shown(n).contains("9mztr")
+}
+
+test "undo takes narrowings away newest first" {
+    let n = fresh()
+    n.toggle_grouping()
+    n.sort_by(.Age)
+    n.toggle_filter(.Restarted)
+    n.set_search("api")
+    assert n.undo_last()
+    assert n.search.is_empty() && n.filters.len() == 1
+    assert n.undo_last()
+    assert n.filters.is_empty() && n.sort.by == SortBy.Age
+    assert n.undo_last()
+    assert n.sort.by == SortBy.Name && n.by_app
+    assert n.undo_last()
+    assert !n.by_app
+    assert !n.undo_last()
+}
+
+test "undoing by hand leaves nothing to undo" {
+    let n = fresh()
+    n.set_search("x")
+    n.set_search("")
+    n.toggle_filter(.Restarted)
+    n.toggle_filter(.Restarted)
+    n.toggle_grouping()
+    n.toggle_grouping()
+    n.sort_by(.Name)
+    n.sort_by(.Name)
+    assert !n.undo_last()
+}
+
+test "workloads sort by the share of replicas that are ready" {
+    let table = parse_table("NAME   READY\na      9/10\nb      1/2\nc      0/0\nd      3/3\n")
+    let entries = read_entries(table, .Some(.Deployments))
+    let n = fresh()
+    n.sort_by(.Ready)
+    let order = ""
+    for line in arrange(table, entries, n) {
+        if line is .Item { entry } { order.push(entries[entry].name) }
+    }
+    assert order == "badc"
+}
+
+priv fn column_order(text: str, title: str, reversed: bool) -> str fails { std.Malformed } {
+    let table = parse_table(text)
+    let entries = read_entries(table, .Some(Resource.parse("things")?))
+    let n = Narrowing.everything(.AsListed)
+    n.sort_by(.Column { title: title.clone() })
+    if reversed { n.sort_by(.Column { title: title.clone() }) }
+    let order = ""
+    for line in arrange(table, entries, n) {
+        if line is .Item { entry } { order.push("$entry") }
+    }
+    order
+}
+
+test "durations in any column sort as durations, and missing ones go last" {
+    let text = "LAST SEEN   REASON\n10m         a\n<none>      b\n5m          c\n2h          d\n"
+    assert column_order(text, "LAST SEEN", false)? == "2031"
+    assert column_order(text, "LAST SEEN", true)? == "3021"
+}
+
+test "sorting by a column that is not there is harmless" {
+    assert column_order("A   B\n1   2\n3   4\n", "GONE", false)? == "01"
+}

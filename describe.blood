@@ -1,0 +1,107 @@
+/// What `kubectl describe` says about one object, and where the reader is in it.
+namespace flow
+
+/// Far more than an object can hold, in case of a flood of events.
+pub const MAX_DESCRIBED_LINES: u64 = 20_000
+
+pub struct DescribedText {
+    /// Safe to draw.
+    lines: Vec<str>
+    /// The line that heads the events, which come last.
+    events: Option<u64>
+}
+
+/// Part of a line, as much as fits on one row.
+@derive(Copy)
+pub struct DescribedRow {
+    line: u64
+    span: Span
+}
+
+pub struct Description {
+    target: Option<Target>
+    name: Option<id.ObjectName>
+    loaded: bool
+    error: str
+    text: DescribedText
+    /// The lines wrapped to `width`. Worked out again only when either changes.
+    rows: Vec<DescribedRow>
+    width: u64
+    /// The first row on screen. The view keeps it from going past the end.
+    top: u64
+    /// A line to go to once it is known on which row it is.
+    wanted: Option<u64>
+}
+
+pub fn Description.none() -> Description {
+    Description {
+        target: .None,
+        name: .None,
+        loaded: false,
+        error: "",
+        text: DescribedText { lines: [], events: .None },
+        rows: [],
+        width: 0,
+        top: 0,
+        wanted: .None,
+    }
+}
+
+pub fn Description.is_of(d: Description, target: Target, name: id.ObjectName) -> bool {
+    d.target == Option<Target>.Some(target.clone()) && d.name == Option<id.ObjectName>.Some(name.clone())
+}
+
+/// Leaves out the middle of what is too long, as the events are at the end.
+pub fn read_description(text: str) -> DescribedText {
+    let all = text.lines()
+    let out = DescribedText { lines: [], events: .None }
+    let half = MAX_DESCRIBED_LINES / 2
+    let left_out: u64 = if all.len() > MAX_DESCRIBED_LINES { all.len() - MAX_DESCRIBED_LINES } else { 0 }
+    for i in 0..all.len() {
+        if left_out > 0 && i >= half && i < half + left_out {
+            if i == half { out.lines.push("… $left_out lines left out …") }
+            continue
+        }
+        // Text of the object's own can hold such a line too, but not after it.
+        if all[i].starts_with("Events:") { out.events = .Some(out.lines.len()) }
+        out.lines.push(clean(all[i].replace("\r", "").replace("\t", "    ")))
+    }
+    out
+}
+
+/// How far the rows after the first of a wrapped line are moved in.
+priv fn hang_of(line: str, width: u64) -> u64 {
+    let spaces: u64 = 0
+    while spaces < line.len() && line.byte(spaces) == ' ' { spaces += 1 }
+    std.num.min(spaces + 2, width / 2)
+}
+
+/// Wraps the lines if the width changed, and settles which row is the first.
+pub fn Description.settle(mut d: Description, width: u64, height: u64) {
+    if d.width != width {
+        // The reader stays on the same line.
+        if d.wanted is .None && d.top < d.rows.len() { d.wanted = .Some(d.rows[d.top].line) }
+        d.rows.clear()
+        for i in 0..d.text.lines.len() {
+            let across = std.num.max(width - hang_of(d.text.lines[i], width), 1)
+            for span in rows_of(d.text.lines[i], across, true, std.u64.MAX) {
+                d.rows.push(DescribedRow { line: i, span })
+            }
+        }
+        d.width = width
+    }
+    if d.wanted is .Some(line) {
+        d.top = 0
+        while d.top < d.rows.len() && d.rows[d.top].line < line { d.top += 1 }
+        d.wanted = .None
+    }
+    d.top = std.num.min(d.top, std.u64.saturating_sub(d.rows.len(), height))
+}
+
+pub fn Description.take(mut d: Description, text: str) {
+    d.text = read_description(text)
+    d.rows.clear()
+    d.width = 0
+    d.error = ""
+    d.loaded = true
+}

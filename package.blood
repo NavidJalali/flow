@@ -1,0 +1,13 @@
+Package {
+    name: "flow"
+    version: "0.1.0"
+    entry: "flow.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "fuzzy", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
+    ]
+}

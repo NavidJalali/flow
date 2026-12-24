@@ -1,0 +1,94 @@
+/// Remembers the namespace chosen for each context between runs. The file has
+/// one `namespace context` line per context; namespaces have no spaces, so the
+/// context may.
+namespace flow
+
+pub fn parse_memory(text: str) -> Vec<Place> {
+    let places: Vec<Place> = []
+    for line in text.lines() {
+        try {
+            let space = line.find(" ")?
+            let ns = id.Namespace.parse(line[0..space].clone())?
+            let context = id.ContextName.parse(line[space + 1..].clone())?
+            remember(mut places, Place { context, ns })
+        } catch {
+            std.NotFound => continue,
+            std.Malformed { .. } => continue,
+        }
+    }
+    places
+}
+
+pub fn render_memory(places: Vec<Place>) -> str {
+    let text = ""
+    for place in places {
+        text.push("${place.ns.as_str()} ${place.context.as_str()}\n")
+    }
+    text
+}
+
+/// Records `place`, replacing what was known about its context.
+pub fn remember(mut places: Vec<Place>, move place: Place) {
+    for i in 0..places.len() {
+        if places[i].context == place.context {
+            places[i] = move place
+            return
+        }
+    }
+    places.push(move place)
+}
+
+pub fn recalled(places: Vec<Place>, context: id.ContextName) -> Option<id.Namespace> {
+    for place in places {
+        if place.context == context { return .Some(place.ns.clone()) }
+    }
+    .None
+}
+
+/// `$XDG_STATE_HOME/flow/namespaces`, or under `~/.local/state`.
+pub fn memory_path(state_home: Option<str>, home: Option<str>) -> Option<str> {
+    if state_home is .Some(dir) {
+        if !dir.is_empty() { return .Some("$dir/flow/namespaces") }
+    }
+    if home is .Some(dir) {
+        if !dir.is_empty() { return .Some("$dir/.local/state/flow/namespaces") }
+    }
+    .None
+}
+
+/// A missing or unreadable file only means nothing is remembered yet.
+pub fn load_memory(path: str) -> Vec<Place> needs { std.sys.Fs } {
+    try { parse_memory(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => [],
+        std.Malformed { .. } => [],
+    }
+}
+
+/// Re-reads the file before writing, so that another running flow keeps its choices.
+pub fn save_place(path: str, move place: Place) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let places = load_memory(path)
+    remember(mut places, move place)
+    let folder = std.path.parent(path) catch { std.NotFound => "." }
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text(path, render_memory(places))?
+}
+
+/// The theme is saved next to the namespaces, in a file of its own.
+priv fn look_path(file: str) -> str {
+    let folder = std.path.parent(file) catch { std.NotFound => "." }
+    std.path.join(folder, "theme")
+}
+
+/// The theme chosen last time. A name that is not known any more is no choice.
+pub fn load_look(file: str) -> Option<Look> needs { std.sys.Fs } {
+    try { Look.named(std.sys.Fs.read_text(look_path(file))?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn save_look(file: str, look: Look) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(file) catch { std.NotFound => "." }
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text(look_path(file), "${look.title()}\n")?
+}

@@ -1,0 +1,200 @@
+namespace flow
+
+priv const BROKEN: str = "Name:         api-1\nLabels:       app=api\nContainers:\n  app:\n    Image:      repo/api:1.2\n    State:      Waiting\nEvents:\n  Type     Reason   Age                From     Message\n  ----     ------   ----               ----     -------\n  Normal   Pulled   3d                 kubelet  Container image \"repo/api:1.2\" already present on machine\n  Warning  BackOff  2m (x5 over 10m)   kubelet  Back-off restarting failed container app in pod api-1_billing THE-END\n"
+
+/// `BROKEN` with lines before the events that wrap on narrow screens only.
+priv fn wrapping() -> str { BROKEN.replace("Name:", "Notes: one two three four five six seven eight nine\nName:") }
+
+priv fn describing() -> State fails { std.Malformed } {
+    let s = showing('1', PODS)?
+    let _ = on_key(mut s, 'D', 0)
+    s
+}
+
+priv fn description_arrives(mut s: State, name: str, text: str) fails { std.Malformed } {
+    apply(mut s, .Described { target: Target { place: place()?, resource: .Pods }, name: id.ObjectName.parse(name)?, text: text.clone() })
+}
+
+test "one object is described by its exact name, never by the start of it" {
+    // `describe pods api` would describe every pod whose name starts with it.
+    let target = Target { place: shop()?, resource: .Pods }
+    assert joined(describe_args(target, id.ObjectName.parse("api-1")?)) == "--context c1 --request-timeout=15s -n shop describe pods/api-1"
+    let custom = Target { place: shop()?, resource: Resource.parse("certificates.cert-manager.io")? }
+    assert joined(describe_args(custom, id.ObjectName.parse("web")?)).ends_with("describe certificates.cert-manager.io/web")
+}
+
+test "D describes anything but contexts and headings" {
+    let s = opened("api")?
+    let _ = press(mut s, 'D')
+    assert s.mode == Mode.Describe && sent(mut s) == "describe pods api"
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.List
+    let _ = press(mut s, 'n')
+    feed(mut s, "shop")
+    let _ = sent(mut s)
+    let _ = press(mut s, 'D')
+    assert sent(mut s) == "describe namespaces shop"
+    let _ = press(mut s, 'q')
+    let _ = press(mut s, 'c')
+    feed(mut s, "c1")
+    let _ = sent(mut s)
+    let _ = press(mut s, 'D')
+    assert sent(mut s) == "" && s.mode == Mode.List
+    let t = two_apps()?
+    let _ = press(mut t, 'b')
+    let _ = press(mut t, 'g')
+    let _ = press(mut t, 'D')
+    assert sent(mut t) == "" && t.mode == Mode.List
+}
+
+test "a description says where you are, and e goes to the events" {
+    let s = describing()?
+    let app = drawn(mut s, 80, 9)
+    assert app.contains("api-1 › Describe") && app.contains("Loading...") && app.contains("e events")
+    description_arrives(mut s, "api-1", BROKEN)?
+    let app = drawn(mut s, 80, 9)
+    assert app.contains("Name:         api-1") && !app.contains("BackOff")
+    let _ = on_key(mut s, 'e', 0)
+    let app = drawn(mut s, 80, 9)
+    assert app.row(2).contains("Events:") && app.contains("Pulled")
+    let _ = on_key(mut s, 'g', 0)
+    assert drawn(mut s, 80, 9).contains("Name:")
+    let _ = on_key(mut s, 'G', 0)
+    assert drawn(mut s, 80, 9).contains("THE-END")
+}
+
+test "events that all fit are shown with what comes before them" {
+    let s = describing()?
+    description_arrives(mut s, "api-1", BROKEN)?
+    let _ = on_key(mut s, 'e', 0)
+    let app = drawn(mut s, 160, 24)
+    assert app.contains("Name:") && app.contains("THE-END")
+}
+
+test "an event's message is wrapped, not cut" {
+    let s = describing()?
+    description_arrives(mut s, "api-1", BROKEN)?
+    for width in [160u16, 80u16, 40u16, 24u16] {
+        let _ = on_key(mut s, 'G', 0)
+        assert drawn(mut s, width, 24).contains("THE-END")
+    }
+}
+
+test "a new width keeps the same line at the top" {
+    let s = describing()?
+    description_arrives(mut s, "api-1", wrapping())?
+    let _ = drawn(mut s, 24, 9)
+    let _ = on_key(mut s, 'e', 0)
+    assert drawn(mut s, 24, 9).row(2).contains("Events:")
+    assert drawn(mut s, 80, 9).row(2).contains("Events:")
+    assert drawn(mut s, 24, 9).row(2).contains("Events:")
+}
+
+test "scrolling a description stops at both ends" {
+    let s = describing()?
+    description_arrives(mut s, "api-1", BROKEN)?
+    let _ = drawn(mut s, 80, 9)
+    let codes: Vec<u32> = ['k', terminal.KEY_PAGE_UP, 'G', 'j', ' ', 'j']
+    for code in codes {
+        let _ = on_key(mut s, code, 0)
+        let _ = drawn(mut s, 80, 9)
+    }
+    let _ = on_key(mut s, 'k', 0)
+    let app = drawn(mut s, 80, 9)
+    assert app.contains("Back-off")
+}
+
+test "a description without events says so" {
+    let s = describing()?
+    description_arrives(mut s, "api-1", "Name: x\nAnnotations: a\n")?
+    let _ = on_key(mut s, 'e', 0)
+    assert s.notice is .Hint { .. }
+}
+
+test "the last heading is the one of the events" {
+    let found = read_description("Data\nEvents:\nfake\n  Events: no\nEvents:  <none>\n")
+    assert found.events == Option<u64>.Some(4)
+}
+
+test "a description that arrives after leaving, or for another item, is ignored" {
+    let s = describing()?
+    let _ = on_key(mut s, terminal.KEY_ESCAPE, 0)
+    description_arrives(mut s, "api-1", BROKEN)?
+    assert s.mode == Mode.List && s.description.name is .None
+    let _ = on_key(mut s, 'j', 0)
+    let _ = on_key(mut s, 'D', 0)
+    description_arrives(mut s, "api-1", BROKEN)?
+    assert drawn(mut s, 80, 9).contains("Loading...")
+    description_arrives(mut s, "api-2", BROKEN)?
+    assert !drawn(mut s, 80, 9).contains("Loading...")
+}
+
+test "a description that arrives while choosing a theme is not lost" {
+    let s = describing()?
+    let _ = on_key(mut s, 't', 0)
+    description_arrives(mut s, "api-1", BROKEN)?
+    let _ = on_key(mut s, terminal.KEY_ESCAPE, 0)
+    assert s.mode == Mode.Describe && drawn(mut s, 80, 9).contains("Name:")
+}
+
+test "a failed description says why" {
+    let s = describing()?
+    apply(mut s, .DescribeFailed { target: Target { place: place()?, resource: .Pods }, name: id.ObjectName.parse("api-1")?, error: "pods is forbidden" })
+    let app = drawn(mut s, 80, 9)
+    assert app.contains("Could not describe it: pods is forbidden") && !app.contains("Loading")
+}
+
+test "an endless description keeps its start and its events" {
+    let text = "Name: x\n"
+    for i in 0..30000u64 {
+        text.push("  data $i\n")
+    }
+    text.push("Events:\n  Warning  BackOff\n")
+    let found = read_description(text)
+    assert found.lines.len() <= MAX_DESCRIBED_LINES + 1
+    assert found.lines[0] == "Name: x" && found.lines[found.lines.len() - 1] == "  Warning  BackOff"
+    assert found.events is .Some(_)
+}
+
+test "a description passes no control sequences on, and fits any size" {
+    let s = describing()?
+    description_arrives(mut s, "api-1", "Name: x\u{1b}]0;pwned\u{7}y\n\tkey\u{1b}[2J: 日本語日本語 🎉\r\n\nEvents:\n  Warning  \u{1b}]0;pwned\u{7}\n")?
+    assert !drawn(mut s, 90, 20).ansi_str().contains("\u{1b}]0;pwned")
+    for size in [(140u16, 30u16), (24u16, 8u16), (10u16, 3u16), (2u16, 2u16), (1u16, 1u16)] {
+        let _ = on_key(mut s, 'e', 0)
+        let _ = drawn(mut s, size.0, size.1)
+    }
+}
+
+test "help and the action menu know describe" {
+    let s = showing('1', PODS)?
+    let _ = on_key(mut s, '?', 0)
+    let app = drawn(mut s, 80, 24)
+    assert app.contains("describe") && app.contains("quit") && app.contains("previous run")
+    let _ = on_key(mut s, 'x', 0)
+    let _ = on_key(mut s, ' ', 0)
+    assert drawn(mut s, 80, 24).contains("Describe")
+}
+
+/// Allocations of one step down and its frame, once everything is warm.
+priv fn scroll_cost(lines: u64) -> u64 fails { std.Malformed } {
+    let text = ""
+    for i in 0..lines {
+        text.push("  Key-${i + 10000}: value\n")
+    }
+    let s = describing()?
+    description_arrives(mut s, "api-1", text)?
+    let app = tui.TestApp.new<Msg>(140, 30)
+    for _ in 0..4u64 {
+        let _ = on_key(mut s, 'j', 0)
+        render(mut s, mut app)
+    }
+    let before = std.perf.heap_allocs()
+    let _ = on_key(mut s, 'j', 0)
+    render(mut s, mut app)
+    std.perf.heap_allocs() - before
+}
+
+test "scrolling costs the same in a description of any length" {
+    assert scroll_cost(100)? == scroll_cost(10000)?
+}

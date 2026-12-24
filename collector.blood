@@ -1,0 +1,58 @@
+/// Measures pods on its own thread, so that a slow metrics server never holds
+/// up the list.
+namespace flow
+
+pub enum VitalsRequest {
+    Watch { place: Place }
+    Stop
+}
+
+/// The metrics server measures about this often, so asking more tells nothing.
+const MEASURE_NS: u64 = 15_000_000_000
+
+pub fn measure(kubectl: Kubectl, place: Place) -> Vec<Msg> needs { std.sys.Process } {
+    let out: Vec<Msg> = []
+    out.push(try { Msg.Specs { place: place.clone(), specs: parse_specs(capture(kubectl, specs_args(place))?) } } catch {
+        KubectlError { message } => .MetricsFailed { place: place.clone(), usage: false, error: message },
+    })
+    out.push(try { Msg.Usage { place: place.clone(), usage: parse_usage(capture(kubectl, usage_args(place))?) } } catch {
+        KubectlError { message } => .MetricsFailed { place: place.clone(), usage: true, error: message },
+    })
+    out
+}
+
+/// Measures the watched place again and again, until the channel closes.
+pub fn collect(
+    kubectl: Kubectl,
+    requests: std.sync.Channel<VitalsRequest>,
+    results: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Process, terminal.TermWakeSys } {
+    let watched: Option<Place> = .None
+    loop {
+        match requests.recv_timeout(MEASURE_NS) {
+            .Ok(first) => {
+                // Only the last thing asked for still matters.
+                let last = first.clone()
+                loop {
+                    match requests.try_recv() {
+                        .Ok(next) => last = next.clone(),
+                        .Err(_) => break,
+                    }
+                }
+                watched = match last {
+                    .Watch { place } => .Some(place.clone()),
+                    .Stop => .None,
+                }
+            }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => break,
+        }
+        if watched is .Some(place) {
+            for msg in measure(kubectl, place) {
+                if requests.is_closed() { break }
+                deliver(results, waker, msg.clone())
+            }
+        }
+    }
+}
