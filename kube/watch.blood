@@ -201,6 +201,7 @@ priv fn start(kubectl: Kubectl, args: Vec<str>) -> std.sys.IoChild needs { std.s
     let command = std.sys.command(kubectl.program)
     command.args = args.clone()
     // It stays in this process group, so that closing the terminal ends it too.
+    // It ends soon by itself, so it needs no guard.
     let options = std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .Capture,
@@ -309,7 +310,7 @@ priv fn follow_list(
     results: std.sync.Channel<Msg>,
     waker: terminal.Waker,
 ) -> WatchEnd needs { std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
-    let child = try { start(kubectl, watch_args(args))? } catch { KubectlError { .. } => return .Refused }
+    let child = try { spawn_guarded(kubectl, watch_args(args), .Capture)? } catch { std.sys.IoError { .. } => return .Refused }
     let clock = std.time.Timer.start()
     let live = LiveTable.new()
     let splitter = LineSplitter.new()

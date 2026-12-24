@@ -72,7 +72,7 @@ test "a container and its previous run are asked for in words that are no flags 
     assert std.text.join(log_args(source), " ") == "--context c1 -n shop logs api-1 --container=proxy --previous --tail=1000"
 }
 
-priv fn streamed(pod: str, container: Option<id.ContainerName>, run: Run) -> str needs {
+priv fn streamed(pod: str, container: Option<id.ContainerName>, run: Run, program: str = "testdata/fake-kubectl") -> str needs {
     std.sys.Process,
     std.sys.Clock,
     std.os.Libc,
@@ -86,7 +86,7 @@ priv fn streamed(pod: str, container: Option<id.ContainerName>, run: Run) -> str
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let place = Place { context: id.ContextName.parse("demo-a")?, ns: id.Namespace.parse("shop")? }
-    let kubectl = Kubectl { program: "testdata/fake-kubectl" }
+    let kubectl = Kubectl { program: program.clone() }
     let source = LogSource { place, name: id.ObjectName.parse(pod)?, container: container.clone(), run }
     let _ = stream(kubectl, 7, source, commands, results, wake.waker())
     let seen: Vec<str> = []
@@ -125,5 +125,34 @@ test "no previous run is told apart from other failures, whatever else kubectl p
     provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         assert streamed("api-7d9f-9mztr", .Some(id.ContainerName.parse("proxy")?), .Previous)? == "7 never ran before; 7 ended"
         assert streamed("gone", .None, .Previous)? == "7:Error from server (NotFound): pods \"gone\" not found; 7 ended"
+    }
+}
+
+test "a kubectl that is not there is reported in the log" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        assert streamed("done", .None, .Current, "testdata/no-such-kubectl")? == "7:cannot run testdata/no-such-kubectl; 7 ended"
+    }
+}
+
+test "a followed log is guarded, and ends when something else is wanted" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let commands = std.sync.Channel.new<LogRequest>(0)
+        defer std.sync.Channel.release(commands)
+        let results = std.sync.Channel.new<Msg>(0)
+        defer std.sync.Channel.release(results)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let place = Place { context: id.ContextName.parse("demo-a")?, ns: id.Namespace.parse("shop")? }
+        let source = LogSource { place, name: id.ObjectName.parse("worker-0")?, container: .Some(id.ContainerName.parse("worker")?), run: .Current }
+        let kubectl = Kubectl { program: "testdata/fake-kubectl" }
+        scope {
+            let reader = fork { stream(kubectl, 7, source, commands, results, waker) }
+            let guarded = settles_at("flow-guard.*logs worker-0", 2)
+            std.sync.Channel.close(commands)
+            let _ = reader.join()
+            assert guarded
+        }
+        assert settles_at("logs worker-0", 0)
     }
 }

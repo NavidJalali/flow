@@ -3,6 +3,8 @@
 A small terminal Kubernetes manager. It drives your own `kubectl`, so your
 kubeconfig and login helpers work unchanged and flow never handles credentials.
 
+![Pods grouped by app, with their health, CPU, memory and restarts](docs/pods.png)
+
 ## Install
 
 ```sh
@@ -70,6 +72,10 @@ Contexts, namespaces and pods are all lists that work the same way.
 | `?` | help |
 | `q`, `ctrl-c` | quit |
 
+`:` finds any type by name, short name or API group:
+
+![Searching the resource types for cert](docs/goto.png)
+
 Delete, restart and scale always ask first. The list follows the
 cluster as it changes, through `kubectl get --watch`. Where watching is not allowed, or
 the list has no names to tell its rows apart, it is read again every two seconds.
@@ -79,6 +85,8 @@ The namespace you pick is remembered for each context, in
 `kubectl`'s current context.
 
 ## Vitals
+
+![The vitals of a crash looping pod: use against limits, graphs and containers](docs/vitals.png)
 
 Pods show the CPU and memory they use against their limits. `v` opens one pod:
 requests, limits, graphs, each container with its restarts and last exit, and
@@ -127,6 +135,8 @@ newer one.
 
 ## Themes
 
+![The theme menu, in Tokyo Night Storm](docs/themes.png)
+
 `t` opens the themes and shows each one as you move to it; `enter` keeps it and
 `esc` goes back. The choice is remembered in `~/.local/state/flow/theme`.
 
@@ -136,6 +146,8 @@ Everforest and Solarized, with light versions of Gruvbox, Solarized and
 Catppuccin. They need a terminal with at least 256 colours.
 
 ## Logs
+
+![A pod's log, with levels, fields and a folded stack trace](docs/logs.png)
 
 `enter` on a pod follows the log of its default container. `c` picks another one,
 also init, sidecar and debug containers, and `p` shows how the container's
@@ -189,6 +201,7 @@ Tests sit beside what they test.
 | `kube/collector.blood` | measures pods on another thread |
 | `kube/shell.blood` | gives the terminal to a shell |
 | `kube/forward.blood` | keeps the port forwards on another thread |
+| `kube/guard.blood` | ends watches, logs and forwards with flow, however it ends |
 | `kube/ports.blood` | what can be forwarded to, and its ports |
 | `kube/metrics.blood` | what pods use and asked for |
 | `kube/containers.blood` | which containers a pod has |

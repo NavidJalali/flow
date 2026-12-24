@@ -105,9 +105,9 @@ test "a full results channel does not hold up a forward, and quitting ends them 
             let _ = requests.send(.Start { forward: first, route: move busy })
             let _ = requests.send(.Start { forward: first.next(), route: move other })
             // Each has its guard, and the guard's watcher.
-            assert settles_at("flow-forward.*busy-forward", 4)
+            assert settles_at("flow-guard.*busy-forward", 4)
             let _ = requests.send(.Stop { forward: first.next() })
-            assert settles_at("flow-forward.*busy-forward", 2)
+            assert settles_at("flow-guard.*busy-forward", 2)
             std.sync.Channel.close(requests)
             let _ = keeper.join()
         }
@@ -118,8 +118,8 @@ test "a full results channel does not hold up a forward, and quitting ends them 
 
 test "a forward ends when flow is gone" {
     provide { std.sys.Host } {
-        let child = spawn_forward(Kubectl { program: FAKE_KUBECTL.clone() }, route(.Pod, "orphan-forward", "7002", "7002")?)?
-        assert settles_at("flow-forward.*orphan-forward", 2)
+        let child = spawn_guarded(Kubectl { program: FAKE_KUBECTL.clone() }, forward_args(route(.Pod, "orphan-forward", "7002", "7002")?), .MergeStdout)?
+        assert settles_at("flow-guard.*orphan-forward", 2)
         // All that is left of a flow that was killed.
         child.close_stdin()
         assert settles_at("orphan-forward", 0)
@@ -129,7 +129,7 @@ test "a forward ends when flow is gone" {
 
 test "a forward ends when flow is gone, also if kubectl is a script around another" {
     provide { std.sys.Host } {
-        let child = spawn_forward(Kubectl { program: "testdata/wrapped-kubectl" }, route(.Pod, "wrapped-forward", "7003", "7003")?)?
+        let child = spawn_guarded(Kubectl { program: "testdata/wrapped-kubectl" }, forward_args(route(.Pod, "wrapped-forward", "7003", "7003")?), .MergeStdout)?
         assert settles_at("testdata/fake-kubectl.*wrapped-forward", 1)
         child.close_stdin()
         assert settles_at("wrapped-forward", 0)

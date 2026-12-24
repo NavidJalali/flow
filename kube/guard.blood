@@ -1,0 +1,35 @@
+/// Runs the kubectls that go on until they are stopped, so that none outlives flow.
+namespace flow
+
+/// Runs kubectl, and ends it once stdin closes, which happens however flow ends.
+/// kubectl does not watch for that itself. The whole process group ends, since
+/// `kubectl` may be a script around the real one. The watcher is in that group
+/// too, and ignores its own signal: it could otherwise die before the others get it.
+/// The second signal is for what such a script started during the first.
+const GUARD: str = r#"command -v "$1" >/dev/null 2>&1 || exit 127
+exec 3<&0
+"$@" 3<&- </dev/null &
+k=$!
+(trap '' TERM; cat <&3 >/dev/null 2>&1; kill 0; kill 0) >/dev/null 2>&1 &
+exec 3<&-
+wait "$k""#
+
+/// What the guard exits with, silently, when there is no such kubectl.
+pub const NOT_FOUND: u8 = 127
+
+/// In a process group of its own, so that ctrl-c in a shell does not reach it.
+pub fn spawn_guarded(kubectl: Kubectl, args: Vec<str>, stderr: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("sh")
+    command.args = owned(["-c", GUARD, "flow-guard", kubectl.program.clone()])
+    for word in args {
+        command.args.push(word.clone())
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: stderr.clone(),
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    std.sys.spawn_io(command, options)?
+}

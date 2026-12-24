@@ -1,0 +1,27 @@
+namespace flow
+
+/// Many at once and more than once, since a guard that can die of its own signal
+/// fails only now and then. `sleep` is as quiet as a kubectl can be: it cannot
+/// notice by writing that nobody listens any more.
+test "what is guarded ends when flow is gone, every time" {
+    provide { std.sys.Host } {
+        for _ in 0..8 {
+            let children = Vec.new_linear<std.sys.IoChild>()
+            try {
+                for _ in 0..10 {
+                    children.push_linear(spawn_guarded(Kubectl { program: "sleep" }, owned(["47.1103"]), .Capture)?)
+                }
+            } catch { std.sys.IoError { .. } => {} }
+            // Each has its guard, and the guard's watcher.
+            let started = children.len() == 10 && settles_at("sleep 47.1103", 30)
+            // All that is left of a flow that was killed.
+            for i in 0..children.len() {
+                children[i].close_stdin()
+            }
+            let ended = settles_at("sleep 47.1103", 0)
+            children.drain_with { move child => child.abort() }
+            assert started
+            assert ended
+        }
+    }
+}

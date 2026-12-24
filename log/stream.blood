@@ -131,21 +131,11 @@ pub fn stream(
     results: std.sync.Channel<Msg>,
     waker: terminal.Waker,
 ) -> Option<LogRequest> needs { std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
-    let command = std.sys.command(kubectl.program)
-    command.args = log_args(source)
-    // Its own messages are read along with the log. It stays in this process
-    // group, so that closing the terminal ends it too.
-    let options = std.sys.SpawnOptions {
-        stdin: .Null,
-        stdout: .Capture,
-        stderr: .MergeStdout,
-        own_group: false,
-        reset_sigpipe: true,
-    }
-    let child = try { std.sys.spawn_io(command, options)? } catch {
+    // Its own messages are read along with the log.
+    let child = try { spawn_guarded(kubectl, log_args(source), .MergeStdout)? } catch {
         std.sys.IoError { .. } => {
             let lines: Vec<str> = []
-            lines.push("cannot run ${kubectl.program}")
+            lines.push("cannot run sh")
             deliver(results, waker, .LogLines { session, lines })
             deliver(results, waker, .LogEnded { session })
             return .None
@@ -175,12 +165,16 @@ pub fn stream(
             }
         }
         splitter.push(chunk.view_of(), mut batch)
-        if ended { splitter.finish(mut batch) }
+        let exit: Option<std.sys.Exit> = .None
+        if ended {
+            splitter.finish(mut batch)
+            exit = child.wait_within(EXIT_NS) catch { std.sys.IoError { .. } => .None }
+            if exit is .Some(.Code(NOT_FOUND)) { batch.push("cannot run ${kubectl.program}") }
+        }
         // Kept until the end, which is near and tells whether these are a log at
         // all. `--tail` bounds them.
         if source.run == Run.Previous {
             if !ended { continue }
-            let exit = child.wait_within(EXIT_NS) catch { std.sys.IoError { .. } => .None }
             if !(exit is .Some(.Code(0))) && is_no_run(batch) {
                 batch.clear()
                 deliver(results, waker, .NoPreviousRun { session })
