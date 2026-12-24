@@ -1,0 +1,219 @@
+/// Being in the dialog that starts a forward, and in the list of forwards.
+namespace flow
+
+pub enum ForwardState {
+    Starting
+    Active
+    Failed { reason: str }
+}
+
+pub struct Forward {
+    forward: id.ForwardId
+    route: Route
+    state: ForwardState
+}
+
+pub struct PortField {
+    text: str
+    /// Typed by the user, so nothing else may change it.
+    typed: bool
+}
+
+/// A forward being filled in. It is for the row it was opened on, whatever the
+/// list shows by now.
+pub struct ForwardForm {
+    place: Place
+    kind: Forwardable
+    name: id.ObjectName
+    local: PortField
+    remote: PortField
+    on_remote: bool
+    declared: Vec<DeclaredPort>
+    picked: u64
+    /// No answer yet about the declared ports.
+    asking: bool
+    /// Why they could not be read.
+    trouble: str
+}
+
+pub fn Route.target(r: Route) -> str { "${r.kind.kubectl()}/${r.name.as_str()}" }
+
+/// How many forwards are up, or about to be.
+pub fn State.forwards_up(s: State) -> u64 {
+    let up: u64 = 0
+    for each in s.forwards {
+        if !(each.state is .Failed { .. }) { up += 1 }
+    }
+    up
+}
+
+priv fn open_forward(mut s: State, place: Place, kind: Forwardable, name: id.ObjectName) {
+    s.forward_form = .Some(ForwardForm {
+        place: place.clone(),
+        kind,
+        name: name.clone(),
+        local: PortField { text: "", typed: false },
+        remote: PortField { text: "", typed: false },
+        on_remote: false,
+        declared: [],
+        picked: 0,
+        asking: true,
+        trouble: "",
+    })
+    s.outbox.push(.Ports { place: place.clone(), kind, name: name.clone() })
+    s.mode = .Forward
+}
+
+/// Until it is typed, the local port goes by the remote one.
+priv fn follow_remote(mut form: ForwardForm) {
+    if form.local.typed { return }
+    form.local.text = try { id.Port.parse(form.remote.text)?.usual_local().as_str() } catch { std.Malformed { .. } => "" }
+}
+
+priv fn pick_port(mut form: ForwardForm, at: u64) {
+    if form.declared.get_view(at) is .Some(declared) {
+        form.remote = PortField { text: declared.port.as_str(), typed: false }
+        form.picked = at
+        follow_remote(mut form)
+    }
+}
+
+/// Takes the ports of the object the dialog is for. `None` if they were not read.
+priv fn learn_ports(mut s: State, place: Place, kind: Forwardable, name: id.ObjectName, ports: Option<Vec<DeclaredPort>>, trouble: str) {
+    if s.forward_form is .Some(open) {
+        if open.place != place || open.kind != kind || open.name != name { return }
+        let form = open.clone()
+        form.asking = false
+        form.trouble = trouble.clone()
+        if ports is .Some(found) { form.declared = found.clone() }
+        if form.declared.is_empty() {
+            // Then the remote one is what has to be typed.
+            if !form.local.typed && !form.remote.typed { form.on_remote = true }
+        } else if !form.remote.typed {
+            pick_port(mut form, 0)
+        }
+        s.forward_form = .Some(move form)
+    }
+}
+
+/// The first digit takes the place of a port that was filled in.
+priv fn type_digit(mut field: PortField, code: u32) {
+    if !field.typed { field.text = "" }
+    field.typed = true
+    if field.text.len() < 5 { std.text.push_scalar(mut field.text, code) }
+}
+
+priv fn delete_digit(mut field: PortField) {
+    field.text = drop_last(field.text)
+    field.typed = true
+}
+
+priv fn close_form(mut s: State) {
+    s.forward_form = .None
+    s.mode = .List
+}
+
+priv fn start_forward(mut s: State, form: ForwardForm) {
+    try {
+        let remote = id.Port.parse(form.remote.text)?
+        let local = id.Port.parse(form.local.text)?
+        for each in s.forwards {
+            if each.route.local == local && !(each.state is .Failed { .. }) {
+                s.notice = .Problem { text: "Local port ${local.as_str()} already goes to ${each.route.target()}." }
+                return
+            }
+        }
+        let route = Route { place: form.place.clone(), kind: form.kind, name: form.name.clone(), local, remote }
+        let forward = s.next_forward
+        s.next_forward = forward.next()
+        s.notice = .Hint { text: "Connecting port ${local.as_str()} to ${route.target()}..." }
+        s.forwards.push(Forward { forward, route: route.clone(), state: .Starting })
+        s.forward_outbox.push(.Start { forward, route: move route })
+        close_form(mut s)
+    } catch {
+        std.Malformed { .. } => s.notice = .Problem { text: "Both ports must be from 1 to 65535." },
+    }
+}
+
+priv fn on_forward_key(mut s: State, code: u32) {
+    let form = match s.forward_form {
+        .Some(open) => open.clone(),
+        .None => return,
+    }
+    if code == terminal.KEY_ESCAPE {
+        close_form(mut s)
+        return
+    }
+    if code == terminal.KEY_ENTER {
+        start_forward(mut s, form)
+        return
+    }
+    if code == terminal.KEY_TAB {
+        form.on_remote = !form.on_remote
+    } else if code == terminal.KEY_DOWN {
+        pick_port(mut form, form.picked + 1)
+    } else if code == terminal.KEY_UP {
+        pick_port(mut form, std.u64.saturating_sub(form.picked, 1))
+    } else if code == terminal.KEY_BACKSPACE || (code >= '0' && code <= '9') {
+        let erase = code == terminal.KEY_BACKSPACE
+        if form.on_remote {
+            if erase { delete_digit(mut form.remote) } else { type_digit(mut form.remote, code) }
+            follow_remote(mut form)
+        } else {
+            if erase { delete_digit(mut form.local) } else { type_digit(mut form.local, code) }
+        }
+    }
+    s.forward_form = .Some(move form)
+}
+
+priv fn open_forwards(mut s: State) {
+    if s.forwards.is_empty() {
+        s.notice = .Hint { text: "Nothing is forwarded. Press p on a pod, workload or service." }
+        return
+    }
+    s.forwards_cursor = std.num.min(s.forwards_cursor, s.forwards.len() - 1)
+    s.mode = .Forwards
+}
+
+/// A failed forward has nothing left to stop.
+priv fn stop_forward(mut s: State) {
+    let gone = s.forwards.try_remove(s.forwards_cursor)
+    if gone is .Some(each) {
+        if !(each.state is .Failed { .. }) {
+            s.forward_outbox.push(.Stop { forward: each.forward })
+            s.notice = .Success { text: "Port ${each.route.local.as_str()} is no longer forwarded" }
+        }
+    }
+    if s.forwards.is_empty() {
+        s.forwards_cursor = 0
+        s.mode = .List
+    } else {
+        s.forwards_cursor = std.num.min(s.forwards_cursor, s.forwards.len() - 1)
+    }
+}
+
+priv fn on_forwards_key(mut s: State, code: u32) {
+    if code == terminal.KEY_ESCAPE || code == 'q' || code == 'P' {
+        s.mode = .List
+    } else if code == 'd' {
+        stop_forward(mut s)
+    } else if code == 'j' || code == terminal.KEY_DOWN {
+        s.forwards_cursor = std.num.min(s.forwards_cursor + 1, s.forwards.len() - 1)
+    } else if code == 'k' || code == terminal.KEY_UP {
+        s.forwards_cursor = std.u64.saturating_sub(s.forwards_cursor, 1)
+    }
+}
+
+/// Takes news of a forward, unless it was stopped meanwhile.
+priv fn hear_of(mut s: State, forward: id.ForwardId, move state: ForwardState) {
+    for i in 0..s.forwards.len() {
+        if s.forwards[i].forward != forward { continue }
+        let ends = "Port ${s.forwards[i].route.local.as_str()} to ${s.forwards[i].route.target()}"
+        s.notice = match state {
+            .Failed { reason } => .Problem { text: "$ends: $reason" },
+            _ => .Success { text: "$ends: connected" },
+        }
+        s.forwards[i].state = move state
+        return
+    }
+}

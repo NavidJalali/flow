@@ -1,0 +1,97 @@
+namespace flow
+
+priv fn shell_in(s: State) -> str {
+    match s.shell {
+        .Some(shell) => "${at(shell.place)} ${shell.name.as_str()} ${shell.container.as_str()}",
+        .None => "none",
+    }
+}
+
+test "a pod with one container opens its shell at once" {
+    let s = opened("api-1 api-2")?
+    let _ = press(mut s, 's')
+    assert sent(mut s) == "containers c1 shop api-1"
+    assert shell_in(s) == "none"
+    containers_arrive(mut s, "api-1", "D\t\nC\tapp\nI\tmigrate\t\n")?
+    assert shell_in(s) == "c1 shop api-1 app"
+    assert sent(mut s) == "pause"
+}
+
+test "a pod with several containers asks which, but not about finished ones" {
+    let s = opened("api-1")?
+    let _ = press(mut s, 's')
+    containers_arrive(mut s, "api-1", "D\tproxy\nC\tapp\nC\tproxy\nI\tmigrate\t\nI\tmesh\tAlways\nE\tdebugger-x\n")?
+    assert shell_in(s) == "none"
+    if s.menu is .Some(menu) {
+        let labels: Vec<str> = []
+        for item in menu.items {
+            labels.push(item.label.clone())
+        }
+        assert std.text.join(labels, " ") == "app proxy mesh debugger-x"
+    } else {
+        assert false
+    }
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert shell_in(s) == "c1 shop api-1 proxy"
+    assert s.mode == Mode.List
+}
+
+test "any key takes back a shell that has not opened" {
+    let s = opened("api-1 api-2")?
+    let _ = press(mut s, 's')
+    let _ = press(mut s, 'j')
+    containers_arrive(mut s, "api-1", "D\t\nC\tapp\n")?
+    assert shell_in(s) == "none"
+    assert s.mode == Mode.List
+}
+
+test "only the pod last asked about gets a shell" {
+    let s = opened("api-1 api-2")?
+    let _ = press(mut s, 's')
+    let _ = press(mut s, 'j')
+    let _ = press(mut s, 's')
+    containers_arrive(mut s, "api-1", "D\t\nC\tapp\n")?
+    assert shell_in(s) == "none"
+    containers_arrive(mut s, "api-2", "D\t\nC\tapp\n")?
+    assert shell_in(s) == "c1 shop api-2 app"
+}
+
+test "containers that could not be read are reported" {
+    let s = opened("api-1")?
+    let _ = press(mut s, 's')
+    apply(mut s, .Containers { place: place_of("c1", "shop")?, name: object("api-1")?, roster: .Failed { error: "forbidden" } })
+    assert shell_in(s) == "none"
+    if s.notice is .Problem { text } { assert text.contains("forbidden") } else { assert false }
+}
+
+test "s still scales a workload" {
+    let s = opened("api-1")?
+    let _ = press(mut s, '2')
+    feed(mut s, "api")
+    let _ = press(mut s, 's')
+    assert s.mode == Mode.Scale
+}
+
+test "after a shell the same row is selected and the list read again" {
+    let s = opened("api-1 api-2")?
+    let _ = press(mut s, 'j')
+    let _ = press(mut s, 's')
+    containers_arrive(mut s, "api-2", "D\t\nC\tapp\n")?
+    let _ = sent(mut s)
+    shell_closed(mut s)
+    assert shell_in(s) == "none"
+    assert selected_name(s) == "api-2"
+    assert sent(mut s) == "rows c1 shop pods"
+}
+
+test "a shell is offered for pods only" {
+    let pod: RowKey = .Object { name: object("api-1")? }
+    let has_shell = false
+    for each in actions_for(.Of { resource: .Pods }, pod) {
+        if each.label == "Shell" { has_shell = each.key == 's' }
+    }
+    assert has_shell
+    for each in actions_for(.Of { resource: .Deployments }, pod) {
+        assert each.label != "Shell"
+    }
+}

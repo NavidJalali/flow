@@ -1,0 +1,43 @@
+namespace flow
+
+priv fn ports_text(found: Vec<DeclaredPort>) -> str {
+    let out: Vec<str> = []
+    for each in found {
+        out.push("${each.port.as_str()}/${each.name}")
+    }
+    std.text.join(out, " ")
+}
+
+test "reads declared ports, but not those kubectl cannot forward" {
+    assert ports_text(parse_ports("8080\tTCP\thttp\n53\tUDP\tdns\n9090\t\t\n8080\tTCP\tagain\nnonsense\n\n")) == "8080/http 9090/"
+}
+
+test "ports are looked for where each kind of object declares them" {
+    let name = id.ObjectName.parse("api")?
+    let pod = std.text.join(ports_args(shop_a()?, .Pod, name), " ")
+    assert pod.starts_with("--context demo-a --request-timeout=15s -n shop get pods api -o jsonpath={range .spec.containers[*].ports[*]}{.containerPort}")
+    let workload = std.text.join(ports_args(shop_a()?, .Of { workload: .Deployment }, name), " ")
+    assert workload.contains("get deployments api -o jsonpath={range .spec.template.spec.containers[*].ports[*]}{.containerPort}")
+    let service = std.text.join(ports_args(shop_a()?, .Service, name), " ")
+    assert service.contains("get services api -o jsonpath={range .spec.ports[*]}{.port}")
+}
+
+test "only what runs in pods can be forwarded to" {
+    assert Resource.Pods.forwardable() is .Some(.Pod)
+    assert Resource.Deployments.forwardable() is .Some(.Of { workload: .Deployment })
+    for name in ["services", "service", "svc"] {
+        assert Resource.parse(name)?.forwardable() is .Some(.Service)
+    }
+    assert Resource.Namespaces.forwardable() is .None
+    assert Resource.parse("configmaps")?.forwardable() is .None
+}
+
+test "the worker reads the ports of a service and a workload" {
+    provide { std.sys.Host } {
+        let kubectl = Kubectl { program: "testdata/fake-kubectl" }
+        let web: Request = .Ports { place: shop_a()?, kind: .Service, name: id.ObjectName.parse("web")? }
+        if perform(kubectl, move web) is .Ports { ports, .. } { assert ports_text(ports) == "80/http 443/https" } else { assert false }
+        let api: Request = .Ports { place: shop_a()?, kind: .Of { workload: .Deployment }, name: id.ObjectName.parse("api")? }
+        if perform(kubectl, move api) is .Ports { ports, .. } { assert ports_text(ports) == "8080/http 9090/metrics" } else { assert false }
+    }
+}

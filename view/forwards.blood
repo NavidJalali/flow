@@ -1,0 +1,94 @@
+/// Draws the dialog that starts a forward, and the list of forwards.
+namespace flow
+
+const FORWARDS_WIDTH: u64 = 96
+/// Borders, padding, title, space, and the state of the selected forward.
+const FORWARDS_CHROME: u64 = 8
+
+/// Empty when nothing is forwarded.
+priv fn forwards_badge(s: State) -> str {
+    let up = s.forwards_up()
+    if up == 0 { "" } else { "⇄ $up" }
+}
+
+priv fn declared_text(form: ForwardForm) -> str {
+    if form.asking { return "asking for its ports..." }
+    if !form.trouble.is_empty() { return "ports not read: ${form.trouble}" }
+    if form.declared.is_empty() { return "declares no ports" }
+    let out: Vec<str> = []
+    for each in form.declared {
+        out.push("${each.port.as_str()} ${each.name}".trim())
+    }
+    "declares ${std.text.join(out, ", ")}"
+}
+
+priv fn draw_port_field(label: str, field: PortField, focused: bool, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.text(if focused { "$label  ${field.text}█" } else { "$label  ${field.text}" }, pen(if focused { th.accent } else { th.text }))
+}
+
+priv fn draw_forward_form(s: State, screen_width: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    if s.forward_form is .Some(form) {
+        let room = std.num.max(std.num.min(std.u64.saturating_sub(screen_width, 8), 72), 1)
+        v.overlay("forward", dialog_box(th)) { v =>
+            v.text(ui.tokens.fit(clean("Forward ${form.kind.kubectl()}/${form.name.as_str()}"), room, .Middle), strong(th.title))
+            v.text(ui.tokens.fit(clean("namespace ${form.place.ns.as_str()}"), room, .Middle), pen(th.quiet))
+            v.text(ui.tokens.fit(clean("context ${form.place.context.as_str()}"), room, .Middle), pen(th.quiet))
+            v.text(ui.tokens.fit(clean(declared_text(form)), room, .Right), pen(if form.trouble.is_empty() { th.quiet } else { th.warn }))
+            v.text(" ")
+            draw_port_field("local ", form.local, !form.on_remote, mut v)
+            draw_port_field("remote", form.remote, form.on_remote, mut v)
+        }
+    }
+}
+
+priv fn draw_forward(each: Forward, selected: bool, width: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let background = if selected { th.selected } else { tui.Color {} }
+    let (mark, ink) = match each.state {
+        .Starting => ("▲", th.warn),
+        .Active => ("●", th.ok),
+        .Failed { .. } => ("✖", th.danger),
+    }
+    let origin = clean("${each.route.place.ns.as_str()} · ${each.route.place.context.as_str()}")
+    let place = ui.tokens.fit(origin, width / 3, .Middle)
+    let room = std.u64.saturating_sub(width, text_width(place) + 6)
+    let ends = clean("127.0.0.1:${each.route.local.as_str()} → ${each.route.target()}:${each.route.remote.as_str()}")
+    v.row(width: .Fill, height: .fixed(1), background: background) { v =>
+        v.text(if selected { "▌ " } else { "  " }, tui.TextOptions { foreground: th.accent.foreground, background })
+        v.text("$mark ", tui.TextOptions { foreground: ink.foreground, background })
+        v.text(ui.tokens.fit(ends, room, .Middle), tui.TextOptions { foreground: th.text.foreground, background, bold: selected })
+        v.spacer(.Fill, .fixed(1))
+        v.text("$place ", tui.TextOptions { foreground: th.quiet.foreground, background })
+    }
+}
+
+priv fn draw_forwards(s: State, screen_width: u64, screen_height: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let width = std.num.max(std.num.min(FORWARDS_WIDTH, std.u64.saturating_sub(screen_width, 2)), 1)
+    let height = std.num.max(std.u64.saturating_sub(screen_height, FORWARDS_CHROME), 1)
+    let look = dialog_box(th)
+    look.min_width = width.to_u16()
+    look.max_width = width.to_u16()
+    look.padding = .xy(1, 0)
+    let inner = std.u64.saturating_sub(width, 4)
+    v.overlay("forwards", look) { v =>
+        v.text("Forwards", strong(th.title))
+        v.text(" ")
+        let first = if s.forwards_cursor >= height { s.forwards_cursor + 1 - height } else { 0 }
+        for i in first..s.forwards.len() {
+            if i - first >= height { break }
+            draw_forward(s.forwards[i], i == s.forwards_cursor, inner, mut v)
+        }
+        v.text(" ")
+        if s.forwards.get_view(s.forwards_cursor) is .Some(each) {
+            let (words, ink) = match each.state {
+                .Starting => ("connecting...", th.warn),
+                .Active => ("connected", th.ok),
+                .Failed { reason } => (reason.clone(), th.danger),
+            }
+            v.text(ui.tokens.fit(clean(words), inner, .Right), pen(ink))
+        }
+    }
+}

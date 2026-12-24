@@ -14,6 +14,7 @@ priv fn describe(req: Request) -> str {
         .Describe { target, name } => "describe ${target.resource.kubectl()} ${name.as_str()}",
         .Containers { place, name } => "containers ${at(place)} ${name.as_str()}",
         .Owner { place, name } => "owner ${at(place)} ${name.as_str()}",
+        .Ports { place, kind, name } => "ports ${at(place)} ${kind.kubectl()}/${name.as_str()}",
         .DeletePod { place, name } => "delete ${at(place)} ${name.as_str()}",
         .Restart { place, workload, name } => "restart ${at(place)} ${workload.kubectl()} ${name.as_str()}",
         .Scale { place, workload, name, replicas } =>
@@ -434,7 +435,7 @@ test "a workload's pods can be deleted and viewed like any pod" {
     let _ = press(mut s, terminal.KEY_ESCAPE)
     let _ = press(mut s, 'r')
     let _ = press(mut s, 's')
-    assert s.mode == Mode.List
+    assert s.mode == Mode.List && sent(mut s) == "containers c1 shop api-1"
     let _ = press(mut s, 'd')
     assert sent(mut s) == "owner c1 shop api-1"
 }

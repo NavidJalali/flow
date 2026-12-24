@@ -1,0 +1,51 @@
+/// Being on the way into a shell: finding out which container it is for. The
+/// terminal is handed over once `State.shell` is set.
+namespace flow
+
+priv fn ask_shell(mut s: State, place: Place, name: id.ObjectName) {
+    s.shell_asked = .Some((place.clone(), name.clone()))
+    s.outbox.push(.Containers { place: place.clone(), name: name.clone() })
+    s.notice = .Hint { text: "Asking which containers ${name.as_str()} has..." }
+}
+
+/// What the terminal leaves behind is not kept up to date meanwhile.
+priv fn open_shell_in(mut s: State, move shell: Shell) {
+    s.shell = .Some(move shell)
+    s.list_outbox.push(.Stop)
+}
+
+/// The containers a shell can be opened in: not those that ran at the start.
+priv fn open_to_shells(found: PodContainers) -> PodContainers {
+    let open = PodContainers { all: [], usual: found.usual.clone() }
+    for each in found.all {
+        if each.kind != ContainerKind.Init { open.all.push(PodContainer { name: each.name.clone(), kind: each.kind }) }
+    }
+    open
+}
+
+/// Takes the containers of the pod a shell was asked for, if it still is.
+priv fn choose_shell(mut s: State, place: Place, name: id.ObjectName, roster: Roster) {
+    if s.shell_asked != Option<(Place, id.ObjectName)>.Some((place.clone(), name.clone())) { return }
+    s.shell_asked = .None
+    s.notice = .Quiet
+    match roster {
+        .Asked => {}
+        .Failed { error } => s.notice = .Problem { text: "No shell: $error" },
+        .Known { found } => {
+            let open = open_to_shells(found)
+            if open.all.len() == 1 {
+                open_shell_in(mut s, Shell { place: place.clone(), name: name.clone(), container: open.all[0].name.clone() })
+            } else if open.all.is_empty() {
+                s.notice = .Problem { text: "${name.as_str()} has no container to open a shell in." }
+            } else {
+                open_menu(mut s, shell_menu(place, name, open))
+            }
+        }
+    }
+}
+
+/// The terminal is flow's again.
+pub fn shell_closed(mut s: State) {
+    s.shell = .None
+    watch(mut s)
+}

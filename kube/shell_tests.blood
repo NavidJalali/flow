@@ -1,0 +1,36 @@
+namespace flow
+
+priv fn shop_a() -> Place fails { std.Malformed } {
+    Place { context: id.ContextName.parse("demo-a")?, ns: id.Namespace.parse("shop")? }
+}
+
+test "a shell asks for bash, then sh, in one container" {
+    let shell = Shell { place: shop_a()?, name: id.ObjectName.parse("api-7d9f-2xkqp")?, container: id.ContainerName.parse("app")? }
+    let args = shell_args(shell)
+    assert args[args.len() - 1] == SHELL_SCRIPT
+    let _ = args.pop() catch { std.NotFound => "" }
+    assert std.text.join(args, " ") == "--context demo-a -n shop exec -it api-7d9f-2xkqp --container=app -- sh -c"
+}
+
+test "only a shell that did not open, or was cut off, needs explaining" {
+    assert !went_wrong(.Code { code: 0 })
+    // Ctrl-c while connecting.
+    assert !went_wrong(.Signal { number: 2 })
+    assert went_wrong(.Code { code: 1 })
+    assert went_wrong(.Code { code: 127 })
+    assert went_wrong(.Signal { number: 9 })
+}
+
+test "a shell ends when flow is gone, and says how it ended while flow is there" {
+    provide { std.sys.Host } {
+        let whole = std.sys.command("sh")
+        whole.args = owned(["-c", SHELL_GUARD, "flow-shell", "sh", "-c", "exit 7"])
+        assert std.sys.Process.run_status(whole)?.status is .Code(7)
+        // The outer script plays the part of flow, and is gone at once.
+        let gone = std.sys.command("sh")
+        let kubectl = "while :; do sleep 1; done"
+        gone.args = owned(["-c", r#"sh -c "$1" flow-shell sh -c "$2" orphan-shell >/dev/null 2>&1 & sleep 0.3"#, "outer", SHELL_GUARD, kubectl])
+        let _ = std.sys.Process.run_status(gone)?
+        assert settles_at("orphan-shell", 0)
+    }
+}

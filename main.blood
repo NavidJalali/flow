@@ -1,7 +1,11 @@
 /// Wires the terminal, the UI state and the kubectl worker together.
 namespace flow
 
-priv fn hand_over(mut s: State, requests: std.sync.Channel<Request>, lists: std.sync.Channel<ListRequest>, logs: std.sync.Channel<LogRequest>, vitals: std.sync.Channel<VitalsRequest>) {
+priv fn hand_over(mut s: State, requests: std.sync.Channel<Request>, lists: std.sync.Channel<ListRequest>, logs: std.sync.Channel<LogRequest>, vitals: std.sync.Channel<VitalsRequest>, forwards: std.sync.Channel<ForwardRequest>) {
+    for request in s.forward_outbox {
+        let _ = forwards.send(request.clone())
+    }
+    s.forward_outbox.clear()
     for request in s.list_outbox {
         let _ = lists.send(request.clone())
     }
@@ -50,6 +54,11 @@ priv fn keep_choice(mut s: State, file: Option<str>) needs { std.sys.Fs } {
     }
 }
 
+/// The screen is also left for a shell, and drawn again after it.
+pub fn after_change(s: State, quit: bool) -> tui.Action {
+    if quit || s.shell is .Some(_) { .Quit } else { .Redraw }
+}
+
 pub fn handle_event(
     mut s: State,
     ev: terminal.Event,
@@ -57,15 +66,16 @@ pub fn handle_event(
     lists: std.sync.Channel<ListRequest>,
     logs: std.sync.Channel<LogRequest>,
     vitals: std.sync.Channel<VitalsRequest>,
+    forwards: std.sync.Channel<ForwardRequest>,
     file: Option<str>,
 ) -> tui.Action needs { std.sys.Fs } {
     match ev {
         .Key { code, mods, kind, key: _, us_key: _ } => {
             if kind == terminal.KEY_RELEASE { return .None }
             let quit = on_key(mut s, code, mods)
-            hand_over(mut s, requests, lists, logs, vitals)
+            hand_over(mut s, requests, lists, logs, vitals, forwards)
             keep_choice(mut s, file)
-            if quit { .Quit } else { .Redraw }
+            after_change(s, quit)
         }
         _ => .None,
     }
@@ -77,22 +87,29 @@ priv fn run() -> u8 needs {
     std.sys.Process,
     std.sys.Stdio,
     std.sys.Clock,
+    std.sys.Signals,
     std.tasks.Tasks,
     std.os.Libc,
     std.os.ExitCleanup,
     terminal.HostSys,
     terminal.TermWakeCtlSys,
     terminal.TermWakeSys,
-} {
+} fails { std.sys.IoError } {
+    // Ctrl-c is a key to flow. While a shell is connecting it is a signal, to
+    // everything in the terminal, and is meant for the shell alone. Opened before
+    // the threads start, since on Linux they take it over from this one.
+    let signals = std.sys.Signals.open([.Int, .Quit])?
+    defer { std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => {} } }
     let program = std.sys.Env.var("FLOW_KUBECTL") ?? "kubectl"
     let kubectl = Kubectl { program: program.clone() }
     let list_kubectl = Kubectl { program: program.clone() }
     let log_kubectl = Kubectl { program: program.clone() }
     let vitals_kubectl = Kubectl { program: program.clone() }
+    let forward_kubectl = Kubectl { program: program.clone() }
+    let shell_kubectl = Kubectl { program: program.clone() }
     let types_kubectl = Kubectl { program }
     // Mouse tracking stays off so that names and manifests can be selected and copied.
     let config = tui.RunConfig { title: "flow", mouse: false }
-    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let waker = wake.waker()
@@ -110,6 +127,9 @@ priv fn run() -> u8 needs {
     let vitals_requests = std.sync.Channel.new<VitalsRequest>(0)
     defer std.sync.Channel.release(vitals_requests)
 
+    let forward_requests = std.sync.Channel.new<ForwardRequest>(0)
+    defer std.sync.Channel.release(forward_requests)
+
     let types_wanted = std.sync.Channel.new<id.ContextName>(0)
     defer std.sync.Channel.release(types_wanted)
 
@@ -119,7 +139,7 @@ priv fn run() -> u8 needs {
         state.memory = load_memory(path)
         state.look = load_look(path) ?? state.look
     }
-    hand_over(mut state, requests, list_requests, log_requests, vitals_requests)
+    hand_over(mut state, requests, list_requests, log_requests, vitals_requests, forward_requests)
 
     let status = scope {
         let worker = fork { work(kubectl, requests, results, waker) }
@@ -127,26 +147,38 @@ priv fn run() -> u8 needs {
         let follower = fork { follow_logs(log_kubectl, log_requests, results, waker) }
         let collector = fork { collect(vitals_kubectl, vitals_requests, results, waker) }
         let discoverer = fork { discover(types_kubectl, types_wanted, results, waker) }
-        let status = tui.run(
-            mut rt, mut state, config, wake, results,
-            { mut s, mut v => draw(mut s, mut v) },
-            { mut s, move msg =>
-                apply(mut s, move msg)
-                hand_over(mut s, requests, list_requests, log_requests, vitals_requests)
-                hand_over_types(mut s, types_wanted)
-                tui.Action.Redraw
-            },
-            { mut s, ev, _ => handle_event(mut s, ev, requests, list_requests, log_requests, vitals_requests, file.clone()) },
-        )
+        let keeper = fork { keep_forwards(forward_kubectl, forward_requests, results, waker) }
+        let status: i32 = 0
+        loop {
+            // Each start of the screen needs a runtime of its own.
+            let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+            status = tui.run(
+                mut rt, mut state, config, wake, results,
+                { mut s, mut v => draw(mut s, mut v) },
+                { mut s, move msg =>
+                    apply(mut s, move msg)
+                    hand_over(mut s, requests, list_requests, log_requests, vitals_requests, forward_requests)
+                    hand_over_types(mut s, types_wanted)
+                    after_change(s, false)
+                },
+                { mut s, ev, _ => handle_event(mut s, ev, requests, list_requests, log_requests, vitals_requests, forward_requests, file.clone()) },
+            )
+            if status != 0 { break }
+            if state.shell is .Some(shell) { open_shell(shell_kubectl, shell) } else { break }
+            shell_closed(mut state)
+            hand_over(mut state, requests, list_requests, log_requests, vitals_requests, forward_requests)
+        }
         std.sync.Channel.close(list_requests)
         std.sync.Channel.close(log_requests)
         std.sync.Channel.close(vitals_requests)
         std.sync.Channel.close(types_wanted)
+        std.sync.Channel.close(forward_requests)
         std.sync.Channel.close(requests)
         std.sync.Channel.close(results)
         // Waited for, always: they return within a frame, having killed kubectl.
         let _ = lister.join()
         let _ = follower.join()
+        let _ = keeper.join()
         // A stuck kubectl cannot be interrupted, so leave without waiting for
         // an answer. A change the user confirmed is always seen through.
         if state.unfinished == 0 {
@@ -171,6 +203,11 @@ pub fn main() -> u8 {
         terminal.TermWakeSys,
         std.tasks.PoolTasks,
     } {
-        run()
+        run() catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("flow could not start: signals cannot be watched here")
+                1
+            }
+        }
     }
 }

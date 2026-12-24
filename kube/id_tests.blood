@@ -57,3 +57,25 @@ test "a parsed value gives its text back unchanged" {
     let n = id.Namespace.parse("shop")?
     assert n.as_str() == "shop"
 }
+
+test "ports are whole numbers from 1 to 65535" {
+    for good in ["1", "80", "65535"] {
+        assert id.Port.parse(good)?.as_str() == good
+    }
+    for bad in ["", "0", "65536", "-1", "+1", "80a", " 80", "99999999999999999999999"] {
+        assert (try id.Port.parse(bad)).is_err()
+    }
+}
+
+test "low ports get a local one that needs no privileges" {
+    assert id.Port.parse("80")?.usual_local().as_str() == "8080"
+    assert id.Port.parse("443")?.usual_local().as_str() == "8443"
+    assert id.Port.parse("9090")?.usual_local().as_str() == "9090"
+}
+
+test "every forward has an identity of its own" {
+    let first = id.ForwardId.first()
+    assert first == id.ForwardId.first()
+    assert first.next() != first
+    assert first.next().next() != first.next()
+}

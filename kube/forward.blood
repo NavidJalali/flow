@@ -1,0 +1,183 @@
+/// Port forwards, which go on in the background until they are stopped.
+namespace flow
+
+/// Exactly what is forwarded where.
+pub struct Route {
+    place: Place
+    kind: Forwardable
+    name: id.ObjectName
+    local: id.Port
+    remote: id.Port
+}
+
+/// The address is said aloud: asked for `localhost`, kubectl is content with only
+/// one of IPv4 and IPv6, so a taken port could go unnoticed.
+pub fn forward_args(route: Route) -> Vec<str> {
+    let target = "${route.kind.kubectl()}/${route.name.as_str()}"
+    let ports = "${route.local.as_str()}:${route.remote.as_str()}"
+    lasting_args(route.place, ["port-forward", "--address=127.0.0.1", target, ports])
+}
+
+pub enum ForwardRequest {
+    Start { forward: id.ForwardId, route: Route }
+    Stop { forward: id.ForwardId }
+}
+
+/// Runs kubectl, and ends it once stdin closes, which happens however flow ends.
+/// kubectl does not watch for that itself. The whole process group ends, since
+/// `kubectl` may be a script around the real one.
+const GUARD: str = r#"exec 3<&0
+"$@" 3<&- </dev/null &
+k=$!
+(cat <&3 >/dev/null 2>&1; kill 0) >/dev/null 2>&1 &
+exec 3<&-
+wait "$k""#
+
+/// How often the forwards are looked after while there are any.
+const TEND_NS: u64 = 100_000_000
+const IDLE_FORWARDS_NS: u64 = 3_600_000_000_000
+/// Reads from one forward before it is another's turn.
+const READS_IN_TURN: u64 = 64
+/// The last lines tell why a forward ended.
+const LAST_WORDS: u64 = 20
+
+linear struct Forwarding {
+    forward: id.ForwardId
+    route: Route
+    child: std.sys.IoChild
+    splitter: LineSplitter
+    last_words: Vec<str>
+    ready: bool
+}
+
+/// In a process group of its own, so that ctrl-c in a shell does not reach it.
+priv fn spawn_forward(kubectl: Kubectl, route: Route) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("sh")
+    command.args = owned(["-c", GUARD, "flow-forward", kubectl.program.clone()])
+    for word in forward_args(route) {
+        command.args.push(word.clone())
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    std.sys.spawn_io(command, options)?
+}
+
+/// Why a forward ended, in kubectl's words where they are plain enough.
+pub fn forward_reason(lines: Vec<str>, route: Route) -> str {
+    let reason = ""
+    for line in lines {
+        if line.contains("address already in use") {
+            return "port ${route.local.as_str()} is already in use on this computer"
+        }
+        let chatter = line.starts_with("Forwarding from ") || line.starts_with("Handling connection ")
+        if !chatter && !line.trim().is_empty() { reason = line.trim() }
+    }
+    if reason.starts_with("error: ") { reason = reason[7..].clone() }
+    if reason.is_empty() { "kubectl ended" } else { reason }
+}
+
+/// Reads what kubectl has said. Answers whether it has ended.
+priv fn listen(mut f: Forwarding, mut chunk: std.bytes.Bytes, mut told: Vec<Msg>) -> bool {
+    let ended = false
+    let lines: Vec<str> = []
+    for _ in 0..READS_IN_TURN {
+        chunk.clear()
+        try {
+            if f.child.read_stdout_within(mut chunk, 1_000_000)? == 0 { ended = true }
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                if kind is .TimedOut { break }
+                ended = true
+            }
+        }
+        f.splitter.push(chunk.view_of(), mut lines)
+        if ended {
+            f.splitter.finish(mut lines)
+            break
+        }
+    }
+    for line in lines {
+        if !f.ready && line.starts_with("Forwarding from ") {
+            f.ready = true
+            told.push(.ForwardReady { forward: f.forward })
+        }
+        // Said for every connection, and tells nothing.
+        if line.starts_with("Handling connection ") { continue }
+        if f.last_words.len() >= LAST_WORDS { let _ = f.last_words.try_remove(0) }
+        f.last_words.push(line.clone())
+    }
+    ended
+}
+
+priv fn end(move f: Forwarding) needs { std.sys.Process } {
+    let Forwarding { child, .. } = move f
+    child.abort()
+}
+
+/// Sends what there is room for. Waiting for room would hold up the forwards:
+/// nothing is taken from the channel while a shell has the terminal.
+priv fn tell(results: std.sync.Channel<Msg>, waker: terminal.Waker, mut told: Vec<Msg>) needs { terminal.TermWakeSys } {
+    while !told.is_empty() {
+        match results.try_send(told[0].clone()) {
+            .Ok(_) => {
+                let _ = told.try_remove(0)
+                let _ = waker.wake()
+            }
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Runs every forward asked for, until it is stopped or the channel closes. None
+/// is left running when this returns.
+pub fn keep_forwards(
+    kubectl: Kubectl,
+    requests: std.sync.Channel<ForwardRequest>,
+    results: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Process, terminal.TermWakeSys } {
+    let running = Vec.new_linear<Forwarding>()
+    let told: Vec<Msg> = []
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        let quiet = running.is_empty() && told.is_empty()
+        match requests.recv_timeout(if quiet { IDLE_FORWARDS_NS } else { TEND_NS }) {
+            .Ok(.Start { forward, route }) => {
+                try {
+                    let child = spawn_forward(kubectl, route)?
+                    running.push_linear(Forwarding { forward, route: route.clone(), child: move child, splitter: LineSplitter.new(), last_words: [], ready: false })
+                } catch {
+                    std.sys.IoError { .. } => told.push(.ForwardEnded { forward, reason: "cannot run sh" }),
+                }
+            }
+            .Ok(.Stop { forward }) => {
+                for i in 0..running.len() {
+                    if running[i].forward == forward {
+                        try { end(running.remove(i)?) } catch { std.NotFound => {} }
+                        break
+                    }
+                }
+            }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => break,
+        }
+        let i: u64 = 0
+        while i < running.len() {
+            if !listen(mut running[i], mut chunk, mut told) {
+                i += 1
+                continue
+            }
+            let exit = running[i].child.wait_within(EXIT_NS) catch { std.sys.IoError { .. } => .None }
+            let reason = if exit is .Some(.Code(127)) { "${kubectl.program}: not found" } else { forward_reason(running[i].last_words, running[i].route) }
+            told.push(.ForwardEnded { forward: running[i].forward, reason })
+            try { end(running.remove(i)?) } catch { std.NotFound => {} }
+        }
+        tell(results, waker, mut told)
+    }
+    running.drain_with { move f => end(move f) }
+}

@@ -1,0 +1,138 @@
+namespace flow
+
+priv fn route(kind: Forwardable, name: str, local: str, remote: str) -> Route fails { std.Malformed } {
+    Route { place: shop_a()?, kind, name: id.ObjectName.parse(name)?, local: id.Port.parse(local)?, remote: id.Port.parse(remote)? }
+}
+
+test "a forward names its place and only listens on this computer" {
+    let start = "--context demo-a -n shop port-forward --address=127.0.0.1"
+    assert std.text.join(forward_args(route(.Of { workload: .Deployment }, "api", "8080", "80")?), " ") == "$start deployments/api 8080:80"
+    assert std.text.join(forward_args(route(.Pod, "worker-0", "9090", "9090")?), " ") == "$start pods/worker-0 9090:9090"
+    assert std.text.join(forward_args(route(.Service, "web", "8080", "80")?), " ") == "$start services/web 8080:80"
+}
+
+priv const FAKE_KUBECTL: str = "testdata/fake-kubectl"
+
+priv fn forwards_text(results: std.sync.Channel<Msg>, wait_ms: u64) -> str {
+    match results.recv_timeout(wait_ms * 1_000_000) {
+        .Ok(.ForwardReady { .. }) => "ready",
+        .Ok(.ForwardEnded { reason, .. }) => "ended: $reason",
+        .Ok(_) => "something else",
+        .Err(_) => "nothing",
+    }
+}
+
+/// Starts one forward to `remote`, reads two results, then has flow quit.
+priv fn forwarded(remote: str, program: str) -> str needs { std.sys.Process, std.tasks.Tasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } fails { std.Malformed } {
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let requests = std.sync.Channel.new<ForwardRequest>(0)
+    defer std.sync.Channel.release(requests)
+    let results = std.sync.Channel.new<Msg>(64)
+    defer std.sync.Channel.release(results)
+    let wanted = route(.Pod, "worker-0", "8080", remote)?
+    scope {
+        let keeper = fork { keep_forwards(Kubectl { program: program.clone() }, requests, results, waker) }
+        let _ = requests.send(.Start { forward: id.ForwardId.first(), route: move wanted })
+        let first = forwards_text(results, 5000)
+        let second = forwards_text(results, 400)
+        std.sync.Channel.close(requests)
+        let _ = keeper.join()
+        "$first; $second"
+    }
+}
+
+test "a forward reports when it is ready, and goes on" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        assert forwarded("80", FAKE_KUBECTL)? == "ready; nothing"
+    }
+}
+
+test "a dropped forward says why" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        assert forwarded("9999", FAKE_KUBECTL)? == "ready; ended: lost connection to pod"
+    }
+}
+
+test "a taken port is named" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        assert forwarded("9998", FAKE_KUBECTL)? == "ended: port 8080 is already in use on this computer; nothing"
+    }
+}
+
+test "a kubectl that is not there is reported" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let told = forwarded("80", "testdata/no-such-kubectl")?
+        assert told.starts_with("ended: ") && told.contains("no-such-kubectl")
+    }
+}
+
+/// How many processes have `mark` in their command line.
+priv fn running(mark: str) -> u64 needs { std.sys.Process } {
+    let command = std.sys.command("pgrep")
+    command.args.push("-f")
+    command.args.push(mark.clone())
+    let out = std.sys.Process.run_status(command) catch { std.sys.IoError { .. } => return 999 }
+    out.stdout.lines().len()
+}
+
+/// Waits a while for the processes to be `wanted` many.
+priv fn settles_at(mark: str, wanted: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let since = std.time.Timer.start()
+    while since.elapsed_ms() < 3000 {
+        if running(mark) == wanted { return true }
+    }
+    false
+}
+
+test "a full results channel does not hold up a forward, and quitting ends them all" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let requests = std.sync.Channel.new<ForwardRequest>(0)
+        defer std.sync.Channel.release(requests)
+        let results = std.sync.Channel.new<Msg>(1)
+        defer std.sync.Channel.release(results)
+        let _ = results.send(.Done { note: "in the way" })
+        let busy = route(.Pod, "busy-forward", "9997", "9997")?
+        let other = route(.Pod, "busy-forward", "7001", "7001")?
+        let first = id.ForwardId.first()
+        let since = std.time.Timer.start()
+        scope {
+            let keeper = fork { keep_forwards(Kubectl { program: FAKE_KUBECTL.clone() }, requests, results, waker) }
+            let _ = requests.send(.Start { forward: first, route: move busy })
+            let _ = requests.send(.Start { forward: first.next(), route: move other })
+            // Each has its guard, and the guard's watcher.
+            assert settles_at("flow-forward.*busy-forward", 4)
+            let _ = requests.send(.Stop { forward: first.next() })
+            assert settles_at("flow-forward.*busy-forward", 2)
+            std.sync.Channel.close(requests)
+            let _ = keeper.join()
+        }
+        assert settles_at("busy-forward", 0)
+        assert since.elapsed_ms() < 8000
+    }
+}
+
+test "a forward ends when flow is gone" {
+    provide { std.sys.Host } {
+        let child = spawn_forward(Kubectl { program: FAKE_KUBECTL.clone() }, route(.Pod, "orphan-forward", "7002", "7002")?)?
+        assert settles_at("flow-forward.*orphan-forward", 2)
+        // All that is left of a flow that was killed.
+        child.close_stdin()
+        assert settles_at("orphan-forward", 0)
+        child.abort()
+    }
+}
+
+test "a forward ends when flow is gone, also if kubectl is a script around another" {
+    provide { std.sys.Host } {
+        let child = spawn_forward(Kubectl { program: "testdata/wrapped-kubectl" }, route(.Pod, "wrapped-forward", "7003", "7003")?)?
+        assert settles_at("testdata/fake-kubectl.*wrapped-forward", 1)
+        child.close_stdin()
+        assert settles_at("wrapped-forward", 0)
+        child.abort()
+    }
+}

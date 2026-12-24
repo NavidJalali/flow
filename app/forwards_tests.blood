@@ -1,0 +1,211 @@
+namespace flow
+
+priv fn ports_arrive(mut s: State, kind: Forwardable, name: str, text: str) fails { std.Malformed } {
+    apply(mut s, .Ports { place: place_of("c1", "shop")?, kind, name: object(name)?, ports: parse_ports(text) })
+}
+
+priv fn fields(s: State) -> str {
+    match s.forward_form {
+        .Some(form) => "${form.local.text}:${form.remote.text}",
+        .None => "none",
+    }
+}
+
+priv fn forwards_sent(mut s: State) -> str {
+    let out: Vec<str> = []
+    for request in s.forward_outbox {
+        out.push(match request {
+            .Start { forward: _, route } =>
+                "start ${at(route.place)} ${route.kind.kubectl()}/${route.name.as_str()} ${route.local.as_str()}:${route.remote.as_str()}",
+            .Stop { .. } => "stop",
+        })
+    }
+    s.forward_outbox.clear()
+    std.text.join(out, "; ")
+}
+
+/// On pods `names`, with the first one's dialog open and its ports known.
+priv fn in_form(names: str, first: str, ports: str) -> State fails { std.Malformed } {
+    let s = opened(names)?
+    let _ = press(mut s, 'p')
+    ports_arrive(mut s, .Pod, first, ports)?
+    let _ = sent(mut s)
+    s
+}
+
+/// Forwards `port` of the selected pod.
+priv fn forward_port(mut s: State, name: str, port: str) fails { std.Malformed } {
+    let _ = press(mut s, 'p')
+    ports_arrive(mut s, .Pod, name, "$port\tTCP\t\n")?
+    let _ = press(mut s, terminal.KEY_ENTER)
+}
+
+priv fn is_problem(s: State, about: str) -> bool {
+    match s.notice {
+        .Problem { text } => text.contains(about),
+        _ => false,
+    }
+}
+
+test "p fills in the first declared port" {
+    let s = opened("api")?
+    apply(mut s, .Opened { place: place_of("c1", "shop")? })
+    go_to(mut s, .Of { resource: Resource.parse("services")? })
+    feed(mut s, "web")
+    let _ = sent(mut s)
+    let _ = press(mut s, 'p')
+    assert sent(mut s) == "ports c1 shop services/web"
+    ports_arrive(mut s, .Service, "web", "80\tTCP\thttp\n443\tTCP\thttps\n")?
+    assert fields(s) == "8080:80"
+}
+
+test "what was typed before the ports arrived stays" {
+    let s = opened("api")?
+    let _ = press(mut s, 'p')
+    type_text(mut s, "7000")
+    ports_arrive(mut s, .Pod, "api", "8080\tTCP\t\n")?
+    assert fields(s) == "7000:8080"
+}
+
+test "without declared ports the remote one is typed, and the local one follows" {
+    let s = in_form("api", "api", "")?
+    type_text(mut s, "80")
+    assert fields(s) == "8080:80"
+    let _ = press(mut s, terminal.KEY_BACKSPACE)
+    assert fields(s) == "8008:8"
+}
+
+test "a digit replaces a port that was filled in, and backspace edits it" {
+    let s = in_form("api", "api", "8080\tTCP\t\n")?
+    type_text(mut s, "9x1")
+    assert fields(s) == "91:8080"
+    let t = in_form("api", "api", "8080\tTCP\t\n")?
+    let _ = press(mut t, terminal.KEY_BACKSPACE)
+    type_text(mut t, "1")
+    assert fields(t) == "8081:8080"
+    type_text(mut t, "23456")
+    assert fields(t) == "80812:8080"
+}
+
+test "up and down go through the declared ports, and tab changes field" {
+    let s = in_form("api", "api", "8080\tTCP\thttp\n9090\tTCP\tmetrics\n")?
+    let _ = press(mut s, terminal.KEY_DOWN)
+    assert fields(s) == "9090:9090"
+    let _ = press(mut s, terminal.KEY_DOWN)
+    assert fields(s) == "9090:9090"
+    let _ = press(mut s, terminal.KEY_UP)
+    assert fields(s) == "8080:8080"
+    let _ = press(mut s, terminal.KEY_TAB)
+    type_text(mut s, "3000")
+    assert fields(s) == "3000:3000"
+}
+
+test "enter forwards to exactly the row it was opened on" {
+    let s = in_form("api db", "api", "80\tTCP\t\n")?
+    feed(mut s, "aaa db")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert forwards_sent(mut s) == "start c1 shop pods/api 8080:80"
+    assert s.mode == Mode.List && s.forwards.len() == 1
+}
+
+test "an unusable port keeps the dialog open" {
+    for bad in ["", "0", "70000"] {
+        let s = in_form("api", "api", "")?
+        type_text(mut s, bad)
+        let _ = press(mut s, terminal.KEY_ENTER)
+        assert s.mode == Mode.Forward && is_problem(s, "65535")
+        assert forwards_sent(mut s) == ""
+    }
+}
+
+test "ports of another object are not taken, and those not read are reported" {
+    let s = in_form("api db", "db", "1234\tTCP\t\n")?
+    assert fields(s) == ":"
+    apply(mut s, .PortsFailed { place: place_of("c1", "shop")?, kind: .Pod, name: object("api")?, error: "forbidden" })
+    if s.forward_form is .Some(form) { assert form.trouble == "forbidden" } else { assert false }
+    type_text(mut s, "5000")
+    let _ = press(mut s, terminal.KEY_TAB)
+    type_text(mut s, "5001")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert forwards_sent(mut s) == "start c1 shop pods/api 5001:5000"
+}
+
+test "escape forwards nothing" {
+    let s = in_form("api", "api", "80\tTCP\t\n")?
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.List && forwards_sent(mut s) == "" && s.forwards.is_empty()
+}
+
+test "a local port flow already forwards is refused, unless that forward failed" {
+    let s = opened("api")?
+    forward_port(mut s, "api", "8080")?
+    let _ = forwards_sent(mut s)
+    forward_port(mut s, "api", "8080")?
+    assert s.mode == Mode.Forward && is_problem(s, "8080") && forwards_sent(mut s) == ""
+    apply(mut s, .ForwardEnded { forward: s.forwards[0].forward, reason: "lost" })
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert forwards_sent(mut s) == "start c1 shop pods/api 8080:8080"
+}
+
+test "a forward is active once kubectl says so, and failed once it drops" {
+    let s = opened("api")?
+    forward_port(mut s, "api", "8080")?
+    let forward = s.forwards[0].forward
+    assert s.forwards[0].state is .Starting
+    apply(mut s, .ForwardReady { forward })
+    assert s.forwards[0].state is .Active
+    apply(mut s, .ForwardEnded { forward, reason: "lost connection to pod" })
+    assert s.forwards[0].state is .Failed { .. }
+    assert is_problem(s, "lost connection to pod") && is_problem(s, "pods/api")
+    assert s.forwards_up() == 0
+}
+
+test "forwards stay when the context changes" {
+    let s = opened("api")?
+    forward_port(mut s, "api", "8080")?
+    let _ = forwards_sent(mut s)
+    apply(mut s, .Opened { place: place_of("c2", "other")? })
+    assert s.forwards.len() == 1 && forwards_sent(mut s) == ""
+    assert at(s.forwards[0].route.place) == "c1 shop"
+}
+
+test "d in the list of forwards stops the selected one, or puts a failed one away" {
+    let s = opened("api")?
+    forward_port(mut s, "api", "8080")?
+    forward_port(mut s, "api", "9090")?
+    let _ = forwards_sent(mut s)
+    let _ = press(mut s, 'P')
+    assert s.mode == Mode.Forwards
+    let _ = press(mut s, 'j')
+    let _ = press(mut s, 'j')
+    let _ = press(mut s, 'd')
+    assert forwards_sent(mut s) == "stop"
+    assert s.forwards.len() == 1 && s.forwards[0].route.local.as_str() == "8080"
+    apply(mut s, .ForwardEnded { forward: s.forwards[0].forward, reason: "lost" })
+    let _ = press(mut s, 'd')
+    assert forwards_sent(mut s) == "" && s.forwards.is_empty()
+    assert s.mode == Mode.List
+}
+
+test "there is no list of forwards without any" {
+    let s = opened("api")?
+    let _ = press(mut s, 'P')
+    assert s.mode == Mode.List && s.notice is .Hint { .. }
+}
+
+test "a forward is offered only for what takes traffic" {
+    let row: RowKey = .Object { name: object("x")? }
+    for each in [("pods", true), ("deployments", true), ("statefulsets", true), ("services", true), ("configmaps", false), ("namespaces", false)] {
+        let offered = false
+        for one in actions_for(.Of { resource: Resource.parse(each.0)? }, row) {
+            if one.key == 'p' { offered = true }
+        }
+        assert offered == each.1
+    }
+    let s = opened("api")?
+    let _ = press(mut s, 'n')
+    feed(mut s, "shop")
+    let _ = sent(mut s)
+    let _ = press(mut s, 'p')
+    assert s.mode == Mode.List && sent(mut s) == ""
+}

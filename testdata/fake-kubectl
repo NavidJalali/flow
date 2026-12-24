@@ -115,6 +115,14 @@ TABLE
 *" logs worker-0 --container=worker --follow --tail=1000")
     printf 'working\n'
     exec sleep 30 ;;
+*" exec -it worker-0 --container=worker -- sh -c "*)
+    echo 'error: Internal error occurred: exec: "sh": executable file not found in $PATH' >&2
+    exit 1 ;;
+*" exec -it api-7d9f-"*" -- sh -c "*)
+    # A shell on this computer, after a moment to connect.
+    sleep "${FLOW_FAKE_CONNECT:-0}"
+    PS1='demo$ ' sh -i
+    exit 0 ;;
 *" --container="*)
     echo "unexpected command: $*" >&2
     exit 1 ;;
@@ -173,6 +181,29 @@ TEXT
     printf 'ReplicaSet/api-7d9f' ;;
 *" -o yaml")
     printf 'apiVersion: v1\nkind: Pod\nmetadata:\n  name: api-7d9f-2xkqp\n  namespace: shop\n' ;;
+*" port-forward --address=127.0.0.1 "*":9999")
+    echo 'Forwarding from 127.0.0.1:9999 -> 9999'
+    echo 'E1224 portforward.go: noise' >&2
+    echo 'error: lost connection to pod' >&2
+    exit 1 ;;
+*" port-forward --address=127.0.0.1 "*":9998")
+    echo 'Unable to listen on port 8080: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:8080: bind: address already in use]' >&2
+    echo 'error: unable to listen on any of the requested ports: [{8080 9998}]' >&2
+    exit 1 ;;
+*" port-forward --address=127.0.0.1 "*":9997")
+    echo 'Forwarding from 127.0.0.1:9997 -> 9997'
+    while :; do echo 'Handling connection for 9997'; done ;;
+*" port-forward --address=127.0.0.1 "*)
+    for last; do :; done
+    echo "Forwarding from 127.0.0.1:${last%:*} -> ${last#*:}"
+    # Not `exec`: tests look for this command line.
+    while :; do sleep 1; done ;;
+*"get services")
+    printf 'NAME   TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)          AGE\nweb    ClusterIP   10.0.0.7     <none>        80/TCP,443/TCP   40d\n' ;;
+*"get services web -o jsonpath="*) printf '80\tTCP\thttp\n443\tTCP\thttps\n' ;;
+*"get deployments api -o jsonpath={range .spec.template"*|*"get pods api-7d9f-"*" -o jsonpath={range .spec.containers[*].ports"*)
+    printf '8080\tTCP\thttp\n9090\tTCP\tmetrics\n53\tUDP\tdns\n' ;;
+*" -o jsonpath={range .spec."*".ports[*]}"*) ;;
 *"-n shop delete pods "*" --wait=false") echo deleted ;;
 *"-n shop rollout restart deployments/api") echo restarted ;;
 *"-n shop scale deployments/api --replicas=5") echo scaled ;;

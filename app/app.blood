@@ -20,6 +20,10 @@ pub enum Mode {
     LogEntry
     /// What one pod uses.
     Vitals
+    /// Filling in `State.forward_form`.
+    Forward
+    /// The list of forwards.
+    Forwards
 }
 
 /// Which list is on screen. Contexts and namespaces are lists like any other.
@@ -63,6 +67,8 @@ pub enum Request {
     /// The containers of the pod whose log is open.
     Containers { place: Place, name: id.ObjectName }
     Owner { place: Place, name: id.ObjectName }
+    /// The ports an object says it has.
+    Ports { place: Place, kind: Forwardable, name: id.ObjectName }
     DeletePod { place: Place, name: id.ObjectName }
     Restart { place: Place, workload: Workload, name: id.ObjectName }
     Scale { place: Place, workload: Workload, name: id.ObjectName, replicas: u64 }
@@ -85,6 +91,12 @@ pub enum Msg {
     LogEnded { session: u64 }
     /// The container has not run before, so there is no such log.
     NoPreviousRun { session: u64 }
+    Ports { place: Place, kind: Forwardable, name: id.ObjectName, ports: Vec<DeclaredPort> }
+    PortsFailed { place: Place, kind: Forwardable, name: id.ObjectName, error: str }
+    /// The forward takes connections now.
+    ForwardReady { forward: id.ForwardId }
+    /// It ended by itself.
+    ForwardEnded { forward: id.ForwardId, reason: str }
     Specs { place: Place, specs: Vec<NamedPod> }
     Usage { place: Place, usage: Vec<Usage> }
     /// `usage` tells which of the two could not be read.
@@ -155,6 +167,17 @@ pub struct State {
     vitals_name: Option<id.ObjectName>
     vitals_top: u64
     log_outbox: Vec<LogRequest>
+    /// The pod a shell was asked for, until its containers are known. Any key takes
+    /// it back, so that the terminal is never taken away by surprise.
+    shell_asked: Option<(Place, id.ObjectName)>
+    /// The shell to hand the terminal to.
+    shell: Option<Shell>
+    forward_form: Option<ForwardForm>
+    /// Of every context, in the order they were started.
+    forwards: Vec<Forward>
+    forwards_cursor: u64
+    next_forward: id.ForwardId
+    forward_outbox: Vec<ForwardRequest>
     /// The types of the open context.
     discovery: Discovery
     /// Contexts whose types are wanted.
@@ -214,6 +237,13 @@ pub fn State.new() -> State {
         vitals_name: .None,
         vitals_top: 0,
         log_outbox: [],
+        shell_asked: .None,
+        shell: .None,
+        forward_form: .None,
+        forwards: [],
+        forwards_cursor: 0,
+        next_forward: id.ForwardId.first(),
+        forward_outbox: [],
         discovery: .NotAsked,
         types_outbox: [],
         memory: [],
@@ -267,6 +297,7 @@ priv fn is_printable(code: u32) -> bool {
 pub fn on_key(mut s: State, code: u32, mods: u8) -> bool {
     if (mods & terminal.MOD_CTRL) != 0 { return code == 'c' }
     s.notice = .Quiet
+    s.shell_asked = .None
     let looking = s.mode == Mode.List || s.mode == Mode.Logs || s.mode == Mode.LogEntry || s.mode == Mode.Vitals || s.mode == Mode.Yaml || s.mode == Mode.Describe
     if looking && code == 't' {
         s.look_before = s.look
@@ -286,6 +317,8 @@ pub fn on_key(mut s: State, code: u32, mods: u8) -> bool {
         .Confirm => on_confirm_key(mut s, code),
         .Help => s.mode = .List,
         .Logs => on_logs_key(mut s, code),
+        .Forward => on_forward_key(mut s, code),
+        .Forwards => on_forwards_key(mut s, code),
     }
     false
 }
@@ -353,6 +386,7 @@ pub fn apply(mut s: State, move msg: Msg) {
         .Containers { place, name, roster } => {
             let shown = s.log.name == Option<id.ObjectName>.Some(name.clone()) && s.place == Option<Place>.Some(place.clone())
             if shown { s.log.learn(roster.clone()) }
+            choose_shell(mut s, place, name, roster)
         }
         .Owner { place, name, owner } => {
             if s.mode == Mode.Confirm && is_pending_delete(s, place, name) {
@@ -398,6 +432,10 @@ pub fn apply(mut s: State, move msg: Msg) {
         .LogEnded { session } => {
             if session == s.log.session { s.log.ended = true }
         }
+        .Ports { place, kind, name, ports } => learn_ports(mut s, place, kind, name, .Some(ports.clone()), ""),
+        .PortsFailed { place, kind, name, error } => learn_ports(mut s, place, kind, name, .None, error),
+        .ForwardReady { forward } => hear_of(mut s, forward, .Active),
+        .ForwardEnded { forward, reason } => hear_of(mut s, forward, .Failed { reason: reason.clone() }),
         .NoPreviousRun { session } => {
             if session == s.log.session { s.log.no_run = true }
         }

@@ -1,0 +1,63 @@
+namespace flow
+
+priv fn forwarding(names: str, count: u64) -> State fails { std.Malformed } {
+    let s = opened(names)?
+    for i in 0..count {
+        forward_port(mut s, "api", "${8080 + i}")?
+        apply(mut s, .ForwardReady { forward: s.forwards[i].forward })
+    }
+    s
+}
+
+test "the header counts the forwards that are up" {
+    let s = forwarding("api", 0)?
+    let app = screen_app()
+    render(mut s, mut app)
+    assert !app.contains("⇄")
+    let t = forwarding("api", 3)?
+    apply(mut t, .ForwardEnded { forward: t.forwards[0].forward, reason: "lost" })
+    let narrow = tui.TestApp.new<Msg>(60, 20)
+    render(mut t, mut narrow)
+    assert narrow.contains("⇄ 2") && narrow.contains("● live")
+}
+
+test "the dialog says what is forwarded, and which ports there are" {
+    let s = in_form("api", "api", "8080\tTCP\thttp\n9090\tTCP\tmetrics\n")?
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("Forward pods/api")
+    assert app.contains("namespace shop") && app.contains("context c1")
+    assert app.contains("8080 http, 9090 metrics")
+    assert app.contains("local   8080█") && app.contains("remote  8080")
+}
+
+test "the list of forwards tells where each goes, and how the selected one is" {
+    let s = forwarding("api", 2)?
+    apply(mut s, .ForwardEnded { forward: s.forwards[0].forward, reason: "lost connection to pod" })
+    let _ = press(mut s, 'P')
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("127.0.0.1:8081 → pods/api:8081")
+    assert app.contains("✖ 127.0.0.1:8080") && app.contains("● 127.0.0.1:8081")
+    assert app.contains("shop · c1")
+    assert app.contains("lost connection to pod")
+}
+
+test "the selected forward is on screen however many there are" {
+    let s = forwarding("api", 40)?
+    let _ = press(mut s, 'P')
+    for _ in 0..39u64 {
+        let _ = press(mut s, 'j')
+    }
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("127.0.0.1:8119")
+}
+
+test "help fits an ordinary terminal and tells about shells and forwards" {
+    let s = opened("api")?
+    let _ = press(mut s, '?')
+    let app = tui.TestApp.new<Msg>(80, 24)
+    render(mut s, mut app)
+    assert app.contains("Keys") && app.contains("shell") && app.contains("forward") && app.contains("quit")
+}

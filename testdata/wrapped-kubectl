@@ -1,0 +1,4 @@
+#!/bin/sh
+# A kubectl that is a script around the real one, as some companies have.
+"$(dirname "$0")/fake-kubectl" "$@"
+exit $?

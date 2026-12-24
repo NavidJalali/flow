@@ -99,3 +99,33 @@ pub fn ContainerName.parse(raw: str) -> ContainerName fails { std.Malformed } {
 }
 
 pub fn ContainerName.as_str(n: ContainerName) -> str { n.value.clone() }
+
+/// A TCP port.
+@derive(std.Eq, Copy)
+pub struct Port { priv value: u64 }
+
+pub fn Port.parse(raw: str) -> Port fails { std.Malformed } {
+    if raw.is_empty() || raw.len() > 5 { fail std.Malformed { at: 0 } }
+    let value: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { fail std.Malformed { at: i } }
+        value = value * 10 + (b - '0').to_u64()
+    }
+    if value == 0 || value > 65535 { fail std.Malformed { at: 0 } }
+    Port { value }
+}
+
+/// The port to listen on for this one. Those below 1024 may need privileges.
+pub fn Port.usual_local(p: Port) -> Port {
+    if p.value < 1024 { Port { value: p.value + 8000 } } else { p }
+}
+
+pub fn Port.as_str(p: Port) -> str { "${p.value}" }
+
+/// Tells forwards apart, also those of the same port one after another.
+@derive(std.Eq, Copy)
+pub struct ForwardId { priv value: u64 }
+
+pub fn ForwardId.first() -> ForwardId { ForwardId { value: 1 } }
+pub fn ForwardId.next(f: ForwardId) -> ForwardId { ForwardId { value: f.value + 1 } }

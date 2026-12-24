@@ -114,12 +114,12 @@ test "the sort menu starts on the current column, so choosing it reverses" {
 test "actions are listed for the selected item, and their keys work" {
     let s = opened("api")?
     let _ = press(mut s, ' ')
-    assert open_labels(s) == "Logs, Vitals, YAML, Describe, Delete"
+    assert open_labels(s) == "Logs, Shell, Vitals, YAML, Describe, Forward, Delete"
     let _ = press(mut s, 'd')
     assert s.mode == Mode.Confirm && sent(mut s) == "owner c1 shop api"
     let w = on_workloads('2', "api")?
     let _ = press(mut w, ' ')
-    assert open_labels(w) == "Pods, YAML, Describe, Restart, Scale"
+    assert open_labels(w) == "Pods, YAML, Describe, Forward, Restart, Scale"
     let _ = press(mut w, terminal.KEY_DOWN)
     let _ = press(mut w, terminal.KEY_ENTER)
     assert sent(mut w) == "yaml deployments api"

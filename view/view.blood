@@ -71,11 +71,14 @@ priv fn draw_header(s: State, width: u64, mut v: tui.View<Msg>) {
         else if s.place is .None && !(s.page is .Contexts) { ("● connecting", th.warn) }
         else if !s.loaded { ("● loading", th.warn) }
         else { ("● live", th.ok) }
-    let room = std.u64.saturating_sub(width, text_width(state) + 9)
+    let badge = forwards_badge(s)
+    let badge_room = if badge.is_empty() { 0 } else { text_width(badge) + 2 }
+    let room = std.u64.saturating_sub(width, text_width(state) + badge_room + 9)
     v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1), background: th.raised) { v =>
         v.text("flow", strong(th.accent))
         v.text(ui.tokens.fit(clean(trail(s)), room, .Middle), strong(th.title))
         v.spacer(.Fill, .fixed(1))
+        if !badge.is_empty() { v.text(badge, pen(th.accent)) }
         v.text(state, pen(ink))
     }
 }
@@ -206,6 +209,21 @@ priv fn hints_for(s: State) -> Vec<Hint> {
         hint(mut hints, "g", "top")
         if !paused { hint(mut hints, "G", if s.log.run == Run.Previous { "end" } else { "follow" }) }
         hint(mut hints, "esc", if s.log.steps.is_empty() { "back" } else { "undo" })
+    } else if s.mode == Mode.Forward {
+        hint(mut hints, "enter", "forward")
+        hint(mut hints, "tab", "other port")
+        if s.forward_form is .Some(form) {
+            if form.declared.len() > 1 { hint(mut hints, "↑/↓", "declared ports") }
+        }
+        hint(mut hints, "esc", "cancel")
+    } else if s.mode == Mode.Forwards {
+        let failed = match s.forwards.get_view(s.forwards_cursor) {
+            .Some(each) => each.state is .Failed { .. },
+            .None => false,
+        }
+        hint(mut hints, "d", if failed { "remove" } else { "stop" })
+        hint(mut hints, "j/k", "move")
+        hint(mut hints, "esc", "close")
     } else if s.mode == Mode.Help {
         hint(mut hints, "any key", "close")
     } else if s.mode == Mode.List {
@@ -326,14 +344,14 @@ priv fn draw_help(mut v: tui.View<Msg>) {
     let th = v.theme()
     let lines = [
         "/               search every column",
-        "f  o            filter, sort",
-        "b               group pods by app",
+        "f  o  b         filter, sort, group pods by app",
         "esc             undo the last of these, or go back",
         "enter           open: cluster, workload, pod logs",
         "p  c            in a log: previous run, container",
         "space           everything the item can do",
-        "v               vitals: cpu, memory, limits, exits",
-        "y  D            view YAML, describe with events",
+        "v  y  D         vitals, YAML, describe with events",
+        "s               open a shell in a pod",
+        "p  P            forward a port, list the forwards",
         "d               delete pod",
         "r  s            restart, scale a workload",
         "t               themes",
@@ -387,6 +405,8 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
         .Confirm => draw_confirm(s, mut v),
         .Scale => draw_scale(s, mut v),
         .Help => draw_help(mut v),
+        .Forward => draw_forward_form(s, full, mut v),
+        .Forwards => draw_forwards(s, full, screen, mut v),
         .Menu => {
             if s.menu is .Some(menu) { draw_menu(menu, full, screen, mut v) }
         }

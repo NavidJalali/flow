@@ -1,0 +1,80 @@
+/// A shell in a container, in the user's own terminal.
+namespace flow
+
+/// Exactly where a shell opens.
+pub struct Shell {
+    place: Place
+    name: id.ObjectName
+    container: id.ContainerName
+}
+
+/// It ends well whatever the user ran last, so that a failure can only mean that
+/// the shell did not open or was cut off.
+pub const SHELL_SCRIPT: str = "if command -v bash >/dev/null 2>&1; then bash; else sh; fi; exit 0"
+
+/// Where a command that stays open goes. No `--request-timeout`: it would end it.
+priv fn lasting_args(place: Place, rest: [str]) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("--context")
+    args.push(place.context.as_str())
+    args.push("-n")
+    args.push(place.ns.as_str())
+    for word in rest {
+        args.push(word.clone())
+    }
+    args
+}
+
+pub fn shell_args(shell: Shell) -> Vec<str> {
+    let container = "--container=${shell.container.as_str()}"
+    lasting_args(shell.place, ["exec", "-it", shell.name.as_str(), container, "--", "sh", "-c", SHELL_SCRIPT])
+}
+
+/// Becomes kubectl, so that keys, signals and how it ends are all its own, with a
+/// watcher beside it that ends it if flow, its parent, is gone.
+const SHELL_GUARD: str = r#"k=$$
+(while kill -0 "$PPID" && kill -0 "$k"; do sleep 1; done; kill "$k") </dev/null >/dev/null 2>&1 &
+exec "$@""#
+
+/// Ctrl-c while kubectl is still connecting is the user changing their mind.
+pub fn went_wrong(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code != 0,
+        .Signal { number } => number != 2,
+        .Unknown => true,
+    }
+}
+
+/// Gives kubectl the terminal until the shell ends. If something went wrong, what
+/// kubectl said stays there to be read until the user has seen it.
+pub fn open_shell(kubectl: Kubectl, shell: Shell) needs { std.sys.Process, std.sys.Stdio } {
+    let where_to = terminal.sanitize("${shell.name.as_str()} · ${shell.container.as_str()}")
+    std.sys.Stdio.eprintln("Opening a shell in $where_to")
+    let args = owned(["sh", "-c", SHELL_GUARD, "flow-shell", kubectl.program.clone()])
+    for arg in shell_args(shell) {
+        args.push(arg.clone())
+    }
+    let words: Vec<std.bytes.Bytes> = []
+    for arg in args {
+        let word = std.bytes.Bytes.new()
+        word.push_str(arg)
+        words.push(move word)
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    try {
+        if !went_wrong(std.sys.run_raw_inherit(std.sys.RawCommand.new(move words), options)?) { return }
+        std.sys.Stdio.eprintln("")
+        std.sys.Stdio.eprintln("The shell did not open, or was cut off. kubectl's reason is above; an image without sh has no shell to open.")
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot run sh"),
+    }
+    std.sys.Stdio.eprintln("Press enter to go back to flow.")
+    let answer = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut answer) catch { std.sys.IoError { .. } => 0 }
+}

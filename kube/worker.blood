@@ -117,6 +117,15 @@ priv fn pod_owner(kubectl: Kubectl, move place: Place, move name: id.ObjectName)
     .Owner { place: move place, name: move name, owner }
 }
 
+priv fn declared_ports(kubectl: Kubectl, move place: Place, kind: Forwardable, move name: id.ObjectName) -> Msg needs { std.sys.Process } {
+    try {
+        let ports = parse_ports(capture(kubectl, ports_args(place, kind, name))?)
+        Msg.Ports { place: place.clone(), kind, name: name.clone(), ports }
+    } catch {
+        KubectlError { message } => .PortsFailed { place: place.clone(), kind, name: name.clone(), error: message },
+    }
+}
+
 priv fn change(kubectl: Kubectl, move args: Vec<str>, done: str) -> Msg needs { std.sys.Process } {
     try {
         let _ = capture(kubectl, move args)?
@@ -134,6 +143,7 @@ pub fn perform(kubectl: Kubectl, move req: Request) -> Msg needs { std.sys.Proce
         .Describe { target, name } => description(kubectl, move target, move name),
         .Containers { place, name } => pod_containers(kubectl, move place, move name),
         .Owner { place, name } => pod_owner(kubectl, move place, move name),
+        .Ports { place, kind, name } => declared_ports(kubectl, move place, kind, move name),
         .DeletePod { place, name } => change(kubectl, delete_pod_args(place, name), "Deleted ${name.as_str()}"),
         .Restart { place, workload, name } =>
             change(kubectl, restart_args(place, workload, name), "Restarting ${name.as_str()}"),

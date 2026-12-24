@@ -133,6 +133,7 @@ priv fn choose(mut s: State, choice: Choice) {
             s.look_chosen = .Some(look)
         }
         .ReadLog { container } => choose_container(mut s, container),
+        .OpenShell { shell } => open_shell_in(mut s, Shell { place: shell.place.clone(), name: shell.name.clone(), container: shell.container.clone() }),
         .Narrow { .. } => {}
         .NarrowLog { .. } => {}
     }

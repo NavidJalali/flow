@@ -1,0 +1,64 @@
+/// What a port can be forwarded to, and the ports it says it has.
+namespace flow
+
+/// The kinds of object kubectl finds a pod for.
+@derive(std.Eq, Copy)
+pub enum Forwardable {
+    Pod
+    Of { workload: Workload }
+    Service
+}
+
+pub struct DeclaredPort {
+    port: id.Port
+    /// Empty if it has none.
+    name: str
+}
+
+pub fn Forwardable.kubectl(kind: Forwardable) -> str {
+    match kind {
+        .Pod => "pods",
+        .Of { workload } => workload.kubectl(),
+        .Service => "services",
+    }
+}
+
+/// `None` for what no traffic can be sent to.
+pub fn Resource.forwardable(r: Resource) -> Option<Forwardable> {
+    if r.is_pods() { return .Some(.Pod) }
+    if r.workload() is .Some(workload) { return .Some(.Of { workload }) }
+    if r is .Custom { name } {
+        let word = name.as_str()
+        if word == "services" || word == "service" || word == "svc" { return .Some(.Service) }
+    }
+    .None
+}
+
+pub fn ports_args(place: Place, kind: Forwardable, name: id.ObjectName) -> Vec<str> {
+    let path = match kind {
+        .Pod => r#"jsonpath={range .spec.containers[*].ports[*]}{.containerPort}"#,
+        .Of { .. } => r#"jsonpath={range .spec.template.spec.containers[*].ports[*]}{.containerPort}"#,
+        .Service => r#"jsonpath={range .spec.ports[*]}{.port}"#,
+    }
+    path.push(r#"{"\t"}{.protocol}{"\t"}{.name}{"\n"}{end}"#)
+    place_args(place, ["get", kind.kubectl(), name.as_str(), "-o", path])
+}
+
+/// Reads what `ports_args` prints. kubectl only forwards TCP.
+pub fn parse_ports(text: str) -> Vec<DeclaredPort> {
+    let found: Vec<DeclaredPort> = []
+    for line in text.lines() {
+        let words = line.split("\t")
+        let protocol = word_at(words, 1)
+        if !protocol.is_empty() && protocol != "TCP" { continue }
+        let port = try { id.Port.parse(word_at(words, 0))? } catch {
+            std.Malformed { .. } => continue,
+        }
+        let known = false
+        for each in found {
+            if each.port == port { known = true }
+        }
+        if !known { found.push(DeclaredPort { port, name: word_at(words, 2) }) }
+    }
+    found
+}

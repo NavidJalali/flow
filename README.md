@@ -44,6 +44,9 @@ Contexts, namespaces and pods are all lists that work the same way.
 | `:ns <name>` | switch namespace by name, if you may not list them |
 | `space` | what can be done with the selected item |
 | `enter` | use a context or namespace; open a workload's pods; follow a pod's logs |
+| `s` | open a shell in a pod |
+| `p` | forward a port of a pod, deployment, stateful set or service |
+| `P` | the forwards: see how they are, stop them |
 | `v` | a pod's vitals |
 | `y` | view YAML |
 | `D` | describe anything but a context: what `kubectl describe` says, with its events |
@@ -79,6 +82,30 @@ its storage limits and volume claims.
   This needs a metrics server in the cluster. Graphs cover the last half hour at
   most, from when flow first saw the pod.
 - Live disk and network use are not shown: they need access to node statistics.
+
+## Shell
+
+`s` on a pod gives your terminal to `kubectl exec` until you leave the shell, then
+flow is back where it was. It opens bash if the container has it, and sh if not.
+With several containers, you choose one first. ctrl-c gives up
+while kubectl is looking for the pod; after that kubectl takes every key for the
+shell, so a node that does not answer has to time out. If the shell does not open, kubectl's reason stays on screen until you
+press enter; an image without sh has no shell to open.
+
+## Port forwarding
+
+`p` asks for two ports: the one on this computer and the one to reach. They are
+filled in from the ports the object declares; `↑` `↓` go through those, `tab`
+changes field, and typing replaces what is there. Ports below 1024 get a local one
+8000 higher, such as 8080 for 80.
+
+- Forwards run in the background, whatever list, namespace or context you go to.
+  The header counts them, as in `⇄ 2`.
+- Only this computer can connect to them, at `127.0.0.1`.
+- kubectl forwards to one pod, also for a workload or service. When that pod goes
+  away the forward fails, and is not started again. `P` tells why; `d` there
+  stops a forward, or removes a failed one.
+- They all stop when flow does, however it ends.
 
 ## Describe
 
@@ -137,16 +164,21 @@ Tests sit beside what they test.
 | `app/list.blood` | being in a list: selection, moving, pages, actions on a row |
 | `app/logs.blood` | being in a log: opening it, its container and run |
 | `app/menus.blood` | being in a menu, and carrying out the choice |
+| `app/shell.blood` | choosing the container a shell opens in |
+| `app/forwards.blood` | the forward dialog and the list of forwards |
 | `app/dialogs.blood` | YAML, descriptions, vitals, scaling and confirming |
 | `app/menu.blood` | the palette, filter, sort and action menus themselves |
 | `app/describe.blood` | what kubectl says about one object: wrapping, events, position |
 | `app/memory.blood` | remembers namespaces and the theme between runs |
 | **`kube/`** | **kubectl and what it says** |
-| `kube/id.blood` | checked name types: context, namespace, object, resource |
+| `kube/id.blood` | checked types: context, namespace, object, resource, port |
 | `kube/kube.blood` | kubectl command lines and output parsing |
 | `kube/types.blood` | which resource types a cluster has |
 | `kube/worker.blood` | runs kubectl on its own thread |
 | `kube/collector.blood` | measures pods on another thread |
+| `kube/shell.blood` | gives the terminal to a shell |
+| `kube/forward.blood` | keeps the port forwards on another thread |
+| `kube/ports.blood` | what can be forwarded to, and its ports |
 | `kube/metrics.blood` | what pods use and asked for |
 | `kube/containers.blood` | which containers a pod has |
 | **`list/`** | **what a list shows** |
@@ -162,6 +194,7 @@ Tests sit beside what they test.
 | `view/list.blood` | the list and its details |
 | `view/menu.blood` | menus |
 | `view/log.blood` | logs |
+| `view/forwards.blood` | the forward dialog and list |
 | `view/vitals.blood` | a pod's vitals |
 | `view/describe.blood` | a description |
 | `view/theme.blood` | the themes |

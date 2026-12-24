@@ -23,6 +23,7 @@ pub enum Choice {
     SortOn { by: SortBy }
     Wear { look: Look }
     ReadLog { container: id.ContainerName }
+    OpenShell { shell: Shell }
     /// Presses `key` on exactly the row the menu was opened for.
     Act { key: u32, on: RowKey }
 }
@@ -273,6 +274,18 @@ pub fn container_menu(found: PodContainers, current: Option<id.ContainerName>) -
     menu
 }
 
+/// Starts on the container kubectl would pick.
+pub fn shell_menu(place: Place, name: id.ObjectName, found: PodContainers) -> Menu {
+    let menu = container_menu(found, found.usual)
+    menu.title = "Shell in"
+    for i in 0..menu.items.len() {
+        menu.items[i].ticked = false
+        let container = found.all[i].name.clone()
+        menu.items[i].choice = .OpenShell { shell: Shell { place: place.clone(), name: name.clone(), container } }
+    }
+    menu
+}
+
 /// Starts on the column in use, so that choosing it at once reverses the order.
 pub fn sort_menu(table: Table, columns: Vec<Fitted>, n: Narrowing) -> Menu {
     let items: Vec<MenuItem> = []
@@ -332,9 +345,11 @@ pub fn actions_for(page: Page, on: RowKey) -> Vec<Action> {
         if resource is .Namespaces { actions.push(action(terminal.KEY_ENTER, "enter", "Select")) }
         if resource.workload() is .Some(_) { actions.push(action(terminal.KEY_ENTER, "enter", "Pods")) }
         if resource.is_pods() { actions.push(action(terminal.KEY_ENTER, "enter", "Logs")) }
+        if resource.is_pods() { actions.push(action('s', "s", "Shell")) }
         if resource.is_pods() { actions.push(action('v', "v", "Vitals")) }
         actions.push(action('y', "y", "YAML"))
         actions.push(action('D', "D", "Describe"))
+        if resource.forwardable() is .Some(_) { actions.push(action('p', "p", "Forward")) }
         if resource.is_pods() { actions.push(action('d', "d", "Delete")) }
         if resource.workload() is .Some(_) {
             actions.push(action('r', "r", "Restart"))
