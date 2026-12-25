@@ -9,20 +9,20 @@ case "$*" in
 "config get-contexts -o name") printf 'demo-a\ndemo-b\n' ;;
 "--context demo-a --request-timeout=15s config view --minify -o jsonpath={..namespace}") printf shop ;;
 "--context demo-b --request-timeout=15s config view --minify -o jsonpath={..namespace}") ;;
-"--context demo-a --request-timeout=15s api-resources --verbs=list")
+"--context demo-a --request-timeout=15s api-resources --verbs=list -o wide")
     cat <<'TABLE'
-NAME              SHORTNAMES   APIVERSION           NAMESPACED   KIND
-pods              po           v1                   true         Pod
-serviceaccounts   sa           v1                   true         ServiceAccount
-certificates      cert,certs   cert-manager.io/v1   true         Certificate
-networkpolicies   netpol       networking.k8s.io/v1 true         NetworkPolicy
+NAME              SHORTNAMES   APIVERSION             NAMESPACED   KIND             VERBS                    CATEGORIES
+pods              po           v1                     true         Pod              create,delete,get,list   all
+serviceaccounts   sa           v1                     true         ServiceAccount   create,delete,get,list   
+certificates      cert,certs   cert-manager.io/v1     true         Certificate      create,delete,get,list   cert-manager
+networkpolicies   netpol       networking.k8s.io/v1   true         NetworkPolicy    create,delete,get,list   
 TABLE
     ;;
-"--context demo-b --request-timeout=15s api-resources --verbs=list")
+"--context demo-b --request-timeout=15s api-resources --verbs=list -o wide")
     printf 'NAME   SHORTNAMES   APIVERSION   NAMESPACED   KIND\npods   po           v1           true         Pod\n'
     echo 'error: unable to retrieve the complete list of server APIs: metrics.k8s.io/v1beta1' >&2
     exit 1 ;;
-*" api-resources --verbs=list") echo "Unable to connect to the server: demo outage" >&2; exit 1 ;;
+*" api-resources --verbs=list -o wide") echo "Unable to connect to the server: demo outage" >&2; exit 1 ;;
 *"get serviceaccounts")
     printf 'NAME       SECRETS   AGE\ndefault    0         400d\napi        0         40d\nreporter   1         12d\n' ;;
 *"get namespaces")
@@ -179,8 +179,12 @@ TEXT
 "--context demo-a --request-timeout=15s -n shop describe pods/api")
     echo 'Error from server (NotFound): pods "api" not found' >&2
     exit 1 ;;
-*"-o jsonpath={.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}")
-    printf 'ReplicaSet/api-7d9f' ;;
+*"-n shop get pods "*" -o jsonpath={.metadata}")
+    printf '{"name":"api-7d9f-2xkqp","namespace":"shop","ownerReferences":[{"kind":"ReplicaSet","name":"api-7d9f"}]}' ;;
+*" get namespaces "*" -o jsonpath={.metadata}") printf '{"name":"billing"}' ;;
+*"-n shop get deployments "*" -o jsonpath={.metadata}")
+    printf '{"name":"api","namespace":"shop","annotations":{"argocd.argoproj.io/tracking-id":"shop:apps/Deployment:shop/api"}}' ;;
+*"-n shop get "*" -o jsonpath={.metadata}") printf '{"name":"web","namespace":"shop"}' ;;
 *"-n shop get deployments api -o yaml")
     cat <<'TEXT'
 apiVersion: apps/v1
@@ -282,7 +286,25 @@ JSON
     echo 'error: unable to find specified revision 99 in history' >&2
     exit 1 ;;
 *"-n shop rollout undo deployments/api --to-revision="*) echo 'deployment.apps/api rolled back' ;;
-*"-n shop delete pods "*" --wait=false") echo deleted ;;
+*"-n shop create deployment "*" --dry-run=client -o yaml")
+    printf 'apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  creationTimestamp: null\n  name: web\nspec:\n  replicas: 1\n  strategy: {}\nstatus: {}\n' ;;
+*"-n shop create configmap "*" --dry-run=client -o yaml")
+    printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  creationTimestamp: null\n  name: conf\n' ;;
+*"-n shop create deployment api --image="*" -o name")
+    echo 'error: failed to create deployment: deployments.apps "api" already exists' >&2
+    exit 1 ;;
+*"-n shop create deployment "*" -o name") echo "deployment.apps/$8" ;;
+*"-n shop create namespace "*" -o name") echo "namespace/$8" ;;
+*"-n shop expose deployments/"*" -o name") echo 'service/web' ;;
+*"-n shop create -f - --dry-run=server -o name"|*"-n shop create -f - -o name")
+    input=$(cat)
+    case "$input" in
+    *'kindd:'*) echo 'error: error validating "STDIN": error validating data: kind not set' >&2; exit 1 ;;
+    *'kind: Untriable'*) echo 'Error from server (BadRequest): admission webhook "old.example" does not support dry run' >&2; exit 1 ;;
+    *'kind: ConfigMap'*) echo configmap/conf ;;
+    *) echo deployment.apps/web ;;
+    esac ;;
+*"-n shop delete "*" "*" --wait=false") echo deleted ;;
 *"-n shop rollout restart deployments/api") echo restarted ;;
 *"-n shop scale deployments/api --replicas=5") echo scaled ;;
 *)

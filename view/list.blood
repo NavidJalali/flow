@@ -399,7 +399,7 @@ priv fn draw_details(s: State, height: u64, mut v: tui.View<Msg>) {
             }
         }
         if s.selected is .Some(on) {
-            let actions = actions_for(s.page, on)
+            let actions = actions_for(s.page, on, s.can_delete())
             if used + 2 + actions.len() < room {
                 v.text(" ")
                 v.text("Actions", strong(th.accent))

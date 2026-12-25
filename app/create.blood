@@ -1,0 +1,479 @@
+/// Being on the way to a new object: filling in a form, or writing a manifest and
+/// looking at what it would make.
+namespace flow
+
+/// What can be made from a form, and `Yaml` for all the rest.
+@derive(std.Eq, Copy)
+pub enum Blueprint {
+    Namespace
+    Deployment
+    Service
+    ConfigMap
+    Yaml
+}
+
+pub struct FormField {
+    label: str
+    text: str
+    /// Typed by the user. Until then the first letter takes its place.
+    typed: bool
+    digits: bool
+    /// What leaving it empty means, or empty if it has to be filled in.
+    otherwise: str
+}
+
+pub enum CreateStage {
+    Filling
+    /// The manifest is being made from the form.
+    Drafting
+    InEditor
+    Trying
+    /// `y` creates these. None are known if the cluster could not try it.
+    Ready { made: Vec<Made> }
+    Refused { error: str }
+    Making
+    /// A new namespace, which can be switched to.
+    Made { ns: id.Namespace }
+}
+
+pub struct Creation {
+    place: Place
+    blueprint: Blueprint
+    stage: CreateStage
+    fields: Vec<FormField>
+    at: u64
+    /// Why the form was not taken.
+    error: str
+    /// The manifest, once there is one.
+    text: str
+    /// Whether the user has written any of it.
+    edited: bool
+    /// Tells the answer to this from those to earlier requests.
+    attempt: u64
+    /// Asked once already whether to throw it away.
+    leaving: bool
+}
+
+struct BadField {
+    at: u64
+    why: str
+}
+
+const MAX_FIELD_LENGTH: u64 = 512
+
+pub fn Blueprint.title(b: Blueprint) -> str {
+    match b {
+        .Namespace => "namespace",
+        .Deployment => "deployment",
+        .Service => "service",
+        .ConfigMap => "config map",
+        .Yaml => "YAML",
+    }
+}
+
+priv fn field(label: str, text: str, digits: bool, otherwise: str) -> FormField {
+    FormField { label: label.clone(), text: text.clone(), typed: false, digits, otherwise: otherwise.clone() }
+}
+
+/// `of` is the deployment that a service is for, if it is known.
+priv fn fields_of(blueprint: Blueprint, of: str) -> Vec<FormField> {
+    let fields: Vec<FormField> = []
+    if blueprint == Blueprint.Yaml { return fields }
+    fields.push(field("name", of, false, ""))
+    if blueprint == Blueprint.Deployment {
+        fields.push(field("image", "", false, ""))
+        fields.push(field("replicas", "1", true, ""))
+        fields.push(field("port", "", true, "none"))
+    } else if blueprint == Blueprint.Service {
+        fields.push(field("deployment", of, false, ""))
+        fields.push(field("port", "", true, ""))
+        fields.push(field("pod port", "", true, "the same"))
+    }
+    fields
+}
+
+/// Which form makes what a list holds.
+priv fn blueprint_for(resource: Resource) -> Option<Blueprint> {
+    match resource {
+        .Namespaces => .Some(.Namespace),
+        .Deployments => .Some(.Deployment),
+        .Custom { name } => match name.as_str() {
+            "services" => .Some(.Service),
+            "service" => .Some(.Service),
+            "svc" => .Some(.Service),
+            "configmaps" => .Some(.ConfigMap),
+            "configmap" => .Some(.ConfigMap),
+            "cm" => .Some(.ConfigMap),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn listed_type(s: State) -> Option<ClusterType> {
+    match s.target() {
+        .Some(target) => s.discovery.type_of(target.place.context, target.resource),
+        .None => .None,
+    }
+}
+
+priv fn open_creation(mut s: State, blueprint: Blueprint, of: str) {
+    let place = match s.place {
+        .Some(open) => open.clone(),
+        .None => return,
+    }
+    let creation = Creation {
+        place,
+        blueprint,
+        stage: .Filling,
+        fields: fields_of(blueprint, of),
+        at: 0,
+        error: "",
+        text: "",
+        edited: false,
+        attempt: 0,
+        leaving: false,
+    }
+    if blueprint == Blueprint.Yaml {
+        creation.text = skeleton(listed_type(s))
+        write_manifest(mut s, move creation)
+        return
+    }
+    s.create = .Some(move creation)
+    s.mode = .Create
+}
+
+/// Creates what the list holds, or asks what to create.
+priv fn ask_creation(mut s: State) {
+    match s.page {
+        .Contexts => s.notice = .Hint { text: "Choose a cluster first. Contexts come from your kubeconfig." },
+        .Of { resource } => match blueprint_for(resource) {
+            .Some(blueprint) => open_creation(mut s, blueprint, ""),
+            .None => {
+                if s.place is .None { return }
+                let menu = create_menu(listed_type(s), resource.is_pods())
+                open_menu(mut s, move menu)
+            }
+        },
+    }
+}
+
+/// The text of a field, or what is wrong with it.
+priv fn given(form: Creation, at: u64) -> str fails { BadField } {
+    if form.fields[at].text.is_empty() && form.fields[at].otherwise.is_empty() {
+        fail BadField { at, why: "The ${form.fields[at].label} is missing." }
+    }
+    form.fields[at].text.clone()
+}
+
+priv fn given_name(form: Creation, at: u64) -> id.ObjectName fails { BadField } {
+    let text = given(form, at)?
+    try { id.ObjectName.parse(text)? } catch {
+        std.Malformed { .. } => fail BadField { at, why: "The ${form.fields[at].label} cannot be \"$text\"." },
+    }
+}
+
+priv fn given_port(form: Creation, at: u64) -> id.Port fails { BadField } {
+    let text = given(form, at)?
+    try { id.Port.parse(text)? } catch {
+        std.Malformed { .. } => fail BadField { at, why: "The ${form.fields[at].label} must be from 1 to 65535." },
+    }
+}
+
+priv fn recipe_in(form: Creation) -> Recipe fails { BadField } {
+    match form.blueprint {
+        .Namespace => {
+            let text = given(form, 0)?
+            let ns = try { id.Namespace.parse(text)? } catch {
+                std.Malformed { .. } => fail BadField { at: 0, why: "A namespace has only lowercase letters, digits and dashes." },
+            }
+            .Namespace { ns }
+        }
+        .Deployment => {
+            let name = given_name(form, 0)?
+            let text = given(form, 1)?
+            let image = try { id.ImageRef.parse(text)? } catch {
+                std.Malformed { .. } => fail BadField { at: 1, why: "\"$text\" is not an image." },
+            }
+            let count = given(form, 2)?
+            let replicas = try { std.num.parse_u64(count)? } catch {
+                std.Malformed { .. } => fail BadField { at: 2, why: "The replicas must be a number." },
+                std.Overflow { .. } => fail BadField { at: 2, why: "That is too many replicas." },
+            }
+            let port = if form.fields[3].text.is_empty() { Option<id.Port>.None } else { Option<id.Port>.Some(given_port(form, 3)?) }
+            .Deployment { name, image, replicas, port }
+        }
+        .Service => {
+            let name = given_name(form, 0)?
+            let of = given_name(form, 1)?
+            let port = given_port(form, 2)?
+            .Service { name, of, port, to: if form.fields[3].text.is_empty() { port } else { given_port(form, 3)? } }
+        }
+        .ConfigMap => .ConfigMap { name: given_name(form, 0)? },
+        .Yaml => fail BadField { at: 0, why: "There is no form for this." },
+    }
+}
+
+/// A number for the next request, never used before.
+priv fn next_attempt(mut s: State) -> u64 {
+    s.creations += 1
+    s.creations
+}
+
+/// Makes what the form describes, or its manifest to go on with.
+priv fn submit_form(mut s: State, move form: Creation, as_yaml: bool) {
+    form.error = ""
+    try {
+        let recipe = recipe_in(form)?
+        form.attempt = next_attempt(mut s)
+        if as_yaml || form.blueprint == Blueprint.ConfigMap {
+            form.stage = .Drafting
+            s.outbox.push(.Draft { attempt: form.attempt, place: form.place.clone(), recipe: move recipe })
+        } else {
+            form.stage = .Making
+            s.unfinished += 1
+            s.outbox.push(.Make { attempt: form.attempt, place: form.place.clone(), recipe: move recipe })
+        }
+    } catch {
+        BadField { at, why } => {
+            form.at = at
+            form.error = why.clone()
+        }
+    }
+    s.create = .Some(move form)
+}
+
+priv fn write_manifest(mut s: State, move creation: Creation) {
+    creation.stage = .InEditor
+    creation.leaving = false
+    s.editor = .Some(EditorJob { title: "new", text: creation.text.clone() })
+    s.create = .Some(move creation)
+    s.mode = .Create
+    s.list_outbox.push(.Stop)
+}
+
+priv fn try_manifest(mut s: State, move creation: Creation) {
+    creation.stage = .Trying
+    creation.leaving = false
+    creation.attempt = next_attempt(mut s)
+    s.outbox.push(.TryCreate { attempt: creation.attempt, place: creation.place.clone(), text: creation.text.clone() })
+    s.create = .Some(move creation)
+    s.mode = .Create
+}
+
+priv fn close_creation(mut s: State) {
+    s.create = .None
+    s.mode = .List
+}
+
+/// Takes what the editor left, if it was open for a new object.
+priv fn hear_written(mut s: State, result: EditorResult) -> bool {
+    let creation = match s.create {
+        .Some(open) => open.clone(),
+        .None => return false,
+    }
+    if !(creation.stage is .InEditor) { return false }
+    match result {
+        .Written { text } => {
+            let untouched = !creation.edited && creation.blueprint == Blueprint.Yaml && text == creation.text
+            if !text.trim().is_empty() && !untouched {
+                creation.text = text.clone()
+                creation.edited = true
+                try_manifest(mut s, move creation)
+                return true
+            }
+            s.notice = .Hint { text: "Nothing was written. An editor with its own window needs to wait, as in EDITOR=\"code --wait\"." }
+        }
+        .GaveUp => s.notice = .Hint { text: "The editor gave up, so nothing was created." },
+        .Failed { error } => s.notice = .Problem { text: error.clone() },
+    }
+    if creation.edited {
+        try_manifest(mut s, move creation)
+    } else if creation.fields.is_empty() {
+        close_creation(mut s)
+    } else {
+        creation.stage = .Filling
+        creation.text = ""
+        s.create = .Some(move creation)
+    }
+    true
+}
+
+/// The object being made, if `attempt` is about it.
+priv fn awaited(s: State, attempt: u64) -> Option<Creation> {
+    if s.create is .Some(open) {
+        if open.attempt == attempt { return .Some(open.clone()) }
+    }
+    .None
+}
+
+priv fn hear_draft(mut s: State, attempt: u64, text: str) {
+    if awaited(s, attempt) is .Some(open) {
+        if !(open.stage is .Drafting) { return }
+        let creation = open.clone()
+        creation.text = text.clone()
+        if creation.blueprint == Blueprint.ConfigMap && !text.contains("\ndata:") { creation.text.push("data:\n  # key: value\n") }
+        write_manifest(mut s, move creation)
+    }
+}
+
+/// Shows a refusal where it can be put right: in the form, or with the manifest.
+priv fn show_refusal(mut s: State, move creation: Creation, error: str) {
+    if creation.text.is_empty() {
+        creation.stage = .Filling
+        creation.error = error.clone()
+    } else {
+        creation.stage = .Refused { error: error.clone() }
+    }
+    s.create = .Some(move creation)
+}
+
+priv fn hear_draft_failed(mut s: State, attempt: u64, error: str) {
+    if awaited(s, attempt) is .Some(open) { show_refusal(mut s, open.clone(), error) }
+}
+
+priv fn hear_create_tried(mut s: State, attempt: u64, outcome: CreateTrial) {
+    if awaited(s, attempt) is .Some(open) {
+        let creation = open.clone()
+        creation.stage = match outcome {
+            .Accepted { made } => .Ready { made: made.clone() },
+            .Untried => .Ready { made: [] },
+            .Refused { error } => .Refused { error: error.clone() },
+        }
+        s.create = .Some(move creation)
+    }
+}
+
+priv fn hear_create_failed(mut s: State, attempt: u64, error: str) {
+    s.unfinished = std.u64.saturating_sub(s.unfinished, 1)
+    match awaited(s, attempt) {
+        .Some(open) => show_refusal(mut s, open.clone(), error),
+        // The dialog was left before the answer.
+        .None => s.notice = .Problem { text: "Not created: $error" },
+    }
+}
+
+priv fn hear_created(mut s: State, attempt: u64, place: Place, made: Vec<Made>) {
+    s.unfinished = std.u64.saturating_sub(s.unfinished, 1)
+    s.notice = .Success { text: "Created ${made_words(made)}" }
+    if awaited(s, attempt) is .Some(open) {
+        let creation = open.clone()
+        if creation.blueprint == Blueprint.Namespace && made.len() == 1 {
+            if (try id.Namespace.parse(made[0].name.as_str())).ok() is .Some(ns) {
+                creation.stage = .Made { ns: ns.clone() }
+                s.create = .Some(move creation)
+                return
+            }
+        }
+        close_creation(mut s)
+    }
+    for each in made {
+        if each.workload() is .Some(workload) {
+            begin_rollout(mut s, Rollout {
+                rollout: s.next_rollout,
+                place: place.clone(),
+                workload,
+                name: each.name.clone(),
+                words: "Created ${each.name.as_str()}",
+                before: .None,
+                progress: .None,
+                error: "",
+            })
+            return
+        }
+    }
+}
+
+priv fn type_into(mut form: Creation, code: u32) {
+    let at = form.at
+    if !is_printable(code) || code == ' ' { return }
+    if form.fields[at].digits && (code < '0' || code > '9') { return }
+    if !form.fields[at].typed { form.fields[at].text = "" }
+    form.fields[at].typed = true
+    let room = if form.fields[at].digits { 5 } else { MAX_FIELD_LENGTH }
+    if form.fields[at].text.len() < room { std.text.push_scalar(mut form.fields[at].text, code) }
+}
+
+priv fn paste_into_creation(mut s: State, text: str) {
+    if s.create is .Some(open) {
+        if !(open.stage is .Filling) { return }
+        let form = open.clone()
+        for c in text.trim().chars() {
+            type_into(mut form, c)
+        }
+        s.create = .Some(move form)
+    }
+}
+
+priv fn on_filling_key(mut s: State, move form: Creation, code: u32) {
+    let count = form.fields.len()
+    if code == terminal.KEY_ESCAPE {
+        close_creation(mut s)
+        return
+    }
+    if code == terminal.KEY_ENTER {
+        submit_form(mut s, move form, false)
+        return
+    }
+    if code == terminal.KEY_TAB || code == terminal.KEY_DOWN {
+        form.at = (form.at + 1) % count
+    } else if code == terminal.KEY_UP {
+        form.at = (form.at + count - 1) % count
+    } else if code == terminal.KEY_BACKSPACE {
+        form.fields[form.at].text = drop_last(form.fields[form.at].text)
+        form.fields[form.at].typed = true
+    } else {
+        type_into(mut form, code)
+    }
+    s.create = .Some(move form)
+}
+
+/// `ctrl-e`, since a plain `e` is a letter in a form.
+priv fn form_to_yaml(mut s: State) {
+    if s.create is .Some(open) {
+        if open.stage is .Filling { submit_form(mut s, open.clone(), true) }
+    }
+}
+
+priv fn on_manifest_key(mut s: State, move creation: Creation, code: u32) {
+    if code == terminal.KEY_ESCAPE {
+        if creation.leaving {
+            close_creation(mut s)
+            return
+        }
+        creation.leaving = true
+        s.notice = .Hint { text: "Press esc again to throw this away." }
+    } else if code == 'e' {
+        write_manifest(mut s, move creation)
+        return
+    } else if code == 'y' && creation.stage is .Ready { .. } {
+        creation.stage = .Making
+        creation.attempt = next_attempt(mut s)
+        s.unfinished += 1
+        s.outbox.push(.CreateFrom { attempt: creation.attempt, place: creation.place.clone(), text: creation.text.clone() })
+    } else {
+        creation.leaving = false
+    }
+    s.create = .Some(move creation)
+}
+
+priv fn on_create_key(mut s: State, code: u32) {
+    let creation = match s.create {
+        .Some(open) => open.clone(),
+        .None => {
+            s.mode = .List
+            return
+        }
+    }
+    match creation.stage {
+        .Filling => on_filling_key(mut s, creation.clone(), code),
+        .Ready { .. } => on_manifest_key(mut s, creation.clone(), code),
+        .Refused { .. } => on_manifest_key(mut s, creation.clone(), code),
+        .Made { ns } => {
+            close_creation(mut s)
+            if code == terminal.KEY_ENTER { use_namespace(mut s, ns.clone()) }
+        }
+        // Being made goes on without the dialog, and is told when it is done.
+        _ => if code == terminal.KEY_ESCAPE { close_creation(mut s) },
+    }
+}

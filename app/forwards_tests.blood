@@ -197,7 +197,7 @@ test "a forward is offered only for what takes traffic" {
     let row: RowKey = .Object { name: object("x")? }
     for each in [("pods", true), ("deployments", true), ("statefulsets", true), ("services", true), ("configmaps", false), ("namespaces", false)] {
         let offered = false
-        for one in actions_for(.Of { resource: Resource.parse(each.0)? }, row) {
+        for one in actions_for(.Of { resource: Resource.parse(each.0)? }, row, true) {
             if one.key == 'p' { offered = true }
         }
         assert offered == each.1

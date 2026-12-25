@@ -11,6 +11,7 @@ pub enum MenuKind {
     Actions
     Themes
     Containers
+    Create
 }
 
 /// Whether choosing ticks an item and leaves the menu open.
@@ -24,6 +25,7 @@ pub enum Choice {
     Wear { look: Look }
     ReadLog { container: id.ContainerName }
     OpenShell { shell: Shell }
+    Create { blueprint: Blueprint }
     /// Presses `key` on exactly the row the menu was opened for.
     Act { key: u32, on: RowKey }
 }
@@ -274,6 +276,26 @@ pub fn container_menu(found: PodContainers, current: Option<id.ContainerName>) -
     menu
 }
 
+/// What can be created: a few things from a form, all else as YAML. Starts on that
+/// where a type is listed that has no form.
+pub fn create_menu(listed: Option<ClusterType>, pods: bool) -> Menu {
+    let items: Vec<MenuItem> = []
+    for blueprint in [Blueprint.Deployment, .Service, .ConfigMap, .Namespace, .Yaml] {
+        let note = ""
+        if blueprint == Blueprint.Yaml {
+            note = match listed {
+                .Some(found) => found.kind.as_str(),
+                .None => "anything",
+            }
+        }
+        items.push(MenuItem { label: blueprint.title(), note, aliases: [], ticked: false, choice: .Create { blueprint } })
+    }
+    let last = items.len() - 1
+    let menu = menu_of(.Create, "Create", move items)
+    if !pods { menu.cursor = last }
+    menu
+}
+
 /// Starts on the container kubectl would pick.
 pub fn shell_menu(place: Place, name: id.ObjectName, found: PodContainers) -> Menu {
     let menu = container_menu(found, found.usual)
@@ -331,7 +353,7 @@ priv fn action(key: u32, key_name: str, label: str) -> Action {
 }
 
 /// What can be done with a row, the usual thing first.
-pub fn actions_for(page: Page, on: RowKey) -> Vec<Action> {
+pub fn actions_for(page: Page, on: RowKey, deletable: bool) -> Vec<Action> {
     let actions: Vec<Action> = []
     if on is .Context { .. } {
         actions.push(action(terminal.KEY_ENTER, "enter", "Use"))
@@ -351,13 +373,14 @@ pub fn actions_for(page: Page, on: RowKey) -> Vec<Action> {
         actions.push(action('e', "e", "Edit"))
         actions.push(action('D', "D", "Describe"))
         if resource.forwardable() is .Some(_) { actions.push(action('p', "p", "Forward")) }
-        if resource.is_pods() { actions.push(action('d', "d", "Delete")) }
         if resource.workload() is .Some(_) {
             actions.push(action('h', "h", "History"))
             actions.push(action('i', "i", "Image"))
             actions.push(action('r', "r", "Restart"))
             actions.push(action('s', "s", "Scale"))
         }
+        if resource is .Deployments { actions.push(action('x', "x", "Expose")) }
+        if deletable { actions.push(action('d', "d", "Delete")) }
     }
     actions
 }
@@ -373,9 +396,9 @@ priv fn row_label(on: RowKey) -> str {
     }
 }
 
-pub fn action_menu(page: Page, on: RowKey) -> Menu {
+pub fn action_menu(page: Page, on: RowKey, deletable: bool) -> Menu {
     let items: Vec<MenuItem> = []
-    for each in actions_for(page, on) {
+    for each in actions_for(page, on, deletable) {
         items.push(MenuItem {
             label: each.label.clone(),
             note: each.key_name.clone(),

@@ -116,10 +116,10 @@ test "actions are listed for the selected item, and their keys work" {
     let _ = press(mut s, ' ')
     assert open_labels(s) == "Logs, Shell, Vitals, YAML, Edit, Describe, Forward, Delete"
     let _ = press(mut s, 'd')
-    assert s.mode == Mode.Confirm && sent(mut s) == "owner c1 shop api"
+    assert s.mode == Mode.Confirm && sent(mut s) == "standing c1 shop pods api"
     let w = on_workloads('2', "api")?
     let _ = press(mut w, ' ')
-    assert open_labels(w) == "Pods, YAML, Edit, Describe, Forward, History, Image, Restart, Scale"
+    assert open_labels(w) == "Pods, YAML, Edit, Describe, Forward, History, Image, Restart, Scale, Expose, Delete"
     let _ = press(mut w, terminal.KEY_DOWN)
     let _ = press(mut w, terminal.KEY_ENTER)
     assert sent(mut w) == "yaml deployments api"
@@ -130,7 +130,7 @@ test "an action never lands on another pod than the menu was opened for" {
     let _ = press(mut s, ' ')
     feed(mut s, "aaa api db")
     let _ = press(mut s, 'd')
-    assert sent(mut s) == "owner c1 shop api"
+    assert sent(mut s) == "standing c1 shop pods api"
     let t = opened("api db")?
     let _ = press(mut t, ' ')
     feed(mut t, "db")

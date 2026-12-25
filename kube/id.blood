@@ -73,6 +73,28 @@ pub fn ApiGroup.parse(raw: str) -> ApiGroup fails { std.Malformed } {
 
 pub fn ApiGroup.as_str(n: ApiGroup) -> str { n.value.clone() }
 
+/// A type's name as manifests write it, such as `StatefulSet`.
+@derive(std.Eq)
+pub struct KindName { priv value: str }
+
+pub fn KindName.parse(raw: str) -> KindName fails { std.Malformed } {
+    if !is_made_of(raw, "") { fail std.Malformed { at: 0 } }
+    KindName { value: raw.clone() }
+}
+
+pub fn KindName.as_str(n: KindName) -> str { n.value.clone() }
+
+/// A version of an API with its group, such as `apps/v1`.
+@derive(std.Eq)
+pub struct ApiVersion { priv value: str }
+
+pub fn ApiVersion.parse(raw: str) -> ApiVersion fails { std.Malformed } {
+    if !is_made_of(raw, "./-") { fail std.Malformed { at: 0 } }
+    ApiVersion { value: raw.clone() }
+}
+
+pub fn ApiVersion.as_str(n: ApiVersion) -> str { n.value.clone() }
+
 /// The app a pod belongs to, as told by its labels.
 @derive(std.Eq)
 pub struct AppName { priv value: str }

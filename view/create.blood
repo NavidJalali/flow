@@ -1,0 +1,104 @@
+/// Draws the dialog that creates something.
+namespace flow
+
+/// How much of a refusal or of a list of objects is shown.
+const MAX_CREATE_ROWS: u64 = 12
+
+priv fn draw_lines(text: str, room: u64, ink: tui.TextOptions, mut v: tui.View<Msg>) {
+    let left = MAX_CREATE_ROWS
+    for line in text.lines() {
+        for piece in pieces_of(clean(line.replace("\t", "    ")), room) {
+            if left == 0 {
+                v.text("…", ink)
+                return
+            }
+            v.text(piece, ink)
+            left -= 1
+        }
+    }
+}
+
+priv fn draw_form_field(each: FormField, on: bool, room: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let label = ui.tokens.fit(each.label, 10, .Right)
+    let gap = std.text.repeat(" ", std.u64.saturating_sub(12, text_width(label)))
+    let remark = if each.text.is_empty() && !each.otherwise.is_empty() { "  (${each.otherwise})" } else { "" }
+    let line = "$label$gap${each.text}${if on { "█" } else { "" }}$remark"
+    v.text(ui.tokens.fit(clean(line), room, .Middle), pen(if on { th.accent } else { th.text }))
+}
+
+priv fn draw_creation(s: State, screen_width: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    if s.create is .Some(form) {
+        let room = std.num.max(std.num.min(std.u64.saturating_sub(screen_width, 8), 90), 1)
+        let title = if form.blueprint == Blueprint.Yaml { "Create from YAML" } else { "Create ${form.blueprint.title()}" }
+        v.overlay("create", dialog_box(th)) { v =>
+            v.text(ui.tokens.fit(title, room, .Right), strong(th.title))
+            if form.blueprint != Blueprint.Namespace {
+                v.text(ui.tokens.fit(clean("namespace ${form.place.ns.as_str()}"), room, .Middle), pen(th.quiet))
+            }
+            v.text(ui.tokens.fit(clean("context ${form.place.context.as_str()}"), room, .Middle), pen(th.quiet))
+            v.text(" ")
+            match form.stage {
+                .Ready { made } => {
+                    if made.is_empty() {
+                        draw_lines("The cluster cannot try this out first.", room, pen(th.warn), mut v)
+                    } else {
+                        v.text("The cluster accepts this. It creates:", pen(th.text))
+                        let names: Vec<str> = []
+                        for each in made {
+                            names.push(each.as_str())
+                        }
+                        draw_lines(std.text.join(names, "\n"), room, pen(th.ok), mut v)
+                    }
+                }
+                .Refused { error } => {
+                    v.text("✖ The cluster would not take this", strong(th.danger))
+                    draw_lines(error, room, pen(th.danger), mut v)
+                }
+                .Made { ns } => draw_lines("Created ${ns.as_str()}. Press enter to switch to it.", room, pen(th.ok), mut v)
+                .Trying => v.text("Asking the cluster whether it accepts this...", pen(th.quiet)),
+                _ => {
+                    // A manifest may say something else than the form it came from.
+                    if form.text.is_empty() {
+                        for i in 0..form.fields.len() {
+                            draw_form_field(form.fields[i], i == form.at && form.stage is .Filling, room, mut v)
+                        }
+                    }
+                    if form.stage is .Making { v.text("Creating...", pen(th.quiet)) }
+                    if form.stage is .Drafting { v.text("Writing its YAML...", pen(th.quiet)) }
+                    if !form.error.is_empty() {
+                        v.text(" ")
+                        draw_lines(form.error, room, pen(th.danger), mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn creation_hints(form: Creation, mut hints: Vec<Hint>) {
+    match form.stage {
+        .Filling => {
+            hint(mut hints, "enter", if form.blueprint == Blueprint.ConfigMap { "write its data" } else { "create" })
+            if form.fields.len() > 1 { hint(mut hints, "tab", "next") }
+            hint(mut hints, "ctrl-e", "as YAML")
+            hint(mut hints, "esc", "cancel")
+        }
+        .Ready { .. } => {
+            hint(mut hints, "y", "create")
+            hint(mut hints, "e", "edit again")
+            hint(mut hints, "esc", "discard")
+        }
+        .Refused { .. } => {
+            hint(mut hints, "e", "edit again")
+            hint(mut hints, "esc", "discard")
+        }
+        .Made { .. } => {
+            hint(mut hints, "enter", "switch to it")
+            hint(mut hints, "esc", "stay")
+        }
+        .Making => hint(mut hints, "esc", "close"),
+        _ => hint(mut hints, "esc", "cancel"),
+    }
+}

@@ -114,11 +114,11 @@ priv fn pod_containers(kubectl: Kubectl, move place: Place, move name: id.Object
     .Containers { place: move place, name: move name, roster }
 }
 
-priv fn pod_owner(kubectl: Kubectl, move place: Place, move name: id.ObjectName) -> Msg needs { std.sys.Process } {
-    let owner = try { parse_owner(capture(kubectl, owner_args(place, name))?) } catch {
-        KubectlError { .. } => Owner.Unknown,
+priv fn standing_of(kubectl: Kubectl, move target: Target, move name: id.ObjectName) -> Msg needs { std.sys.Process } {
+    let standing = try { read_standing(capture(kubectl, standing_args(target, name))?) } catch {
+        KubectlError { .. } => Standing.unknown(),
     }
-    .Owner { place: move place, name: move name, owner }
+    .Standing { target: move target, name: move name, standing }
 }
 
 priv fn declared_ports(kubectl: Kubectl, move place: Place, kind: Forwardable, move name: id.ObjectName) -> Msg needs { std.sys.Process } {
@@ -158,9 +158,9 @@ pub fn perform(kubectl: Kubectl, move req: Request) -> Msg needs { std.sys.Proce
         .Yaml { target, name } => manifest(kubectl, move target, move name),
         .Describe { target, name } => description(kubectl, move target, move name),
         .Containers { place, name } => pod_containers(kubectl, move place, move name),
-        .Owner { place, name } => pod_owner(kubectl, move place, move name),
+        .Standing { target, name } => standing_of(kubectl, move target, move name),
         .Ports { place, kind, name } => declared_ports(kubectl, move place, kind, move name),
-        .DeletePod { place, name } => change(kubectl, delete_pod_args(place, name), "Deleted ${name.as_str()}"),
+        .Delete { target, name } => change(kubectl, delete_args(target, name), "Deleting ${name.as_str()}"),
         .Restart { place, workload, name } =>
             roll_out(kubectl, restart_args(place, workload, name), place.clone(), workload, name.clone(), .None, "Restarting ${name.as_str()}"),
         .Scale { place, workload, name, replicas } =>
@@ -169,6 +169,10 @@ pub fn perform(kubectl: Kubectl, move req: Request) -> Msg needs { std.sys.Proce
         .TryImage { place, workload, name, container, image } => try_image(kubectl, move place, workload, move name, move container, move image),
         .SetImage { place, workload, name, container, image, from } =>
             roll_out(kubectl, image_args(place, workload, name, container, image), place.clone(), workload, name.clone(), from, "Changing ${container.as_str()} of ${name.as_str()} to ${image.version()}"),
+        .Draft { attempt, place, recipe } => draft(kubectl, attempt, place, recipe),
+        .Make { attempt, place, recipe } => make(kubectl, attempt, place, recipe),
+        .TryCreate { attempt, place, text } => try_create(kubectl, attempt, place, text),
+        .CreateFrom { attempt, place, text } => create_from(kubectl, attempt, place, text),
         .ReadForEdit { target, name } => manifest_to_edit(kubectl, target, name),
         .TryEdit { target, name, attempt, base, text } => try_edit(kubectl, target, name, attempt, base, text),
         .SaveEdit { target, name, text, before } => save_edit(kubectl, target, name, text, before),
@@ -178,7 +182,7 @@ pub fn perform(kubectl: Kubectl, move req: Request) -> Msg needs { std.sys.Proce
 }
 
 priv fn changes_cluster(request: Request) -> bool {
-    request is .DeletePod { .. } || request is .Restart { .. } || request is .Scale { .. } || request is .RollBack { .. } || request is .SetImage { .. } || request is .SaveEdit { .. }
+    request is .Delete { .. } || request is .Restart { .. } || request is .Scale { .. } || request is .RollBack { .. } || request is .SetImage { .. } || request is .SaveEdit { .. } || request is .Make { .. } || request is .CreateFrom { .. }
 }
 
 priv fn deliver(results: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg) needs { terminal.TermWakeSys } {

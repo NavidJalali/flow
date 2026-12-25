@@ -26,6 +26,8 @@ pub enum Mode {
     Image
     /// Looking at what `State.edit` would change.
     Edit
+    /// On the way to a new object, `State.create`.
+    Create
     /// What one pod uses.
     Vitals
     /// Filling in `State.forward_form`.
@@ -67,7 +69,7 @@ pub struct Kept {
 }
 
 /// Work for the kubectl worker. Each change names exactly what it may touch:
-/// only a pod can be deleted, and only a workload restarted, scaled,
+/// one object is deleted at a time, and only a workload restarted, scaled,
 /// rolled back or given another image. An edit is of one manifest, looked at first.
 pub enum Request {
     Open { context: Option<id.ContextName> }
@@ -75,10 +77,11 @@ pub enum Request {
     Describe { target: Target, name: id.ObjectName }
     /// The containers of the pod whose log is open.
     Containers { place: Place, name: id.ObjectName }
-    Owner { place: Place, name: id.ObjectName }
+    /// What to know about an object before deleting it.
+    Standing { target: Target, name: id.ObjectName }
     /// The ports an object says it has.
     Ports { place: Place, kind: Forwardable, name: id.ObjectName }
-    DeletePod { place: Place, name: id.ObjectName }
+    Delete { target: Target, name: id.ObjectName }
     Restart { place: Place, workload: Workload, name: id.ObjectName }
     Scale { place: Place, workload: Workload, name: id.ObjectName, replicas: u64 }
     /// The versions of a workload.
@@ -86,6 +89,12 @@ pub enum Request {
     /// `from` is the version in use, if known, and what undoing goes back to.
     RollBack { place: Place, workload: Workload, name: id.ObjectName, from: Option<id.Revision>, to: id.Revision }
     SetImage { place: Place, workload: Workload, name: id.ObjectName, container: id.ContainerName, image: id.ImageRef, from: Option<id.Revision> }
+    /// Asks for the manifest of what a recipe would make.
+    Draft { attempt: u64, place: Place, recipe: Recipe }
+    Make { attempt: u64, place: Place, recipe: Recipe }
+    /// Asks what a manifest would create, without creating anything.
+    TryCreate { attempt: u64, place: Place, text: str }
+    CreateFrom { attempt: u64, place: Place, text: str }
     ReadForEdit { target: Target, name: id.ObjectName }
     /// Asks what an edited manifest would change, without changing anything.
     TryEdit { target: Target, name: id.ObjectName, attempt: u64, base: str, text: str }
@@ -103,12 +112,17 @@ pub enum Msg {
     Described { target: Target, name: id.ObjectName, text: str }
     DescribeFailed { target: Target, name: id.ObjectName, error: str }
     Containers { place: Place, name: id.ObjectName, roster: Roster }
-    Owner { place: Place, name: id.ObjectName, owner: Owner }
+    Standing { target: Target, name: id.ObjectName, standing: Standing }
     Done { note: str }
     /// A change was accepted, and its pods are yet to follow.
     RolloutBegan { place: Place, workload: Workload, name: id.ObjectName, before: Option<id.Revision>, note: str }
     Progressed { rollout: id.RolloutId, progress: Progress }
     ProgressFailed { rollout: id.RolloutId, error: str }
+    Drafted { attempt: u64, text: str }
+    DraftFailed { attempt: u64, error: str }
+    CreateTried { attempt: u64, outcome: CreateTrial }
+    Created { attempt: u64, place: Place, made: Vec<Made> }
+    CreateFailed { attempt: u64, error: str }
     Editable { target: Target, name: id.ObjectName, text: str }
     NotEditable { target: Target, name: id.ObjectName, error: str }
     EditTried { attempt: u64, outcome: EditOutcome }
@@ -187,6 +201,10 @@ pub struct State {
     edit: Option<Edit>
     /// What to hand the terminal to an editor for.
     editor: Option<EditorJob>
+    /// The object being created.
+    create: Option<Creation>
+    /// How many requests to create something there have been.
+    creations: u64
     /// The last change made, until it is finished and seen.
     rollout: Option<Rollout>
     next_rollout: id.RolloutId
@@ -199,6 +217,8 @@ pub struct State {
     current_replicas: u64
     warning: str
     warning_ready: bool
+    /// Whether what is to be deleted is in a namespace.
+    delete_scope: Scope
     fetch_error: str
     notice: Notice
     log: LogView
@@ -272,6 +292,8 @@ pub fn State.new() -> State {
         image_form: .None,
         edit: .None,
         editor: .None,
+        create: .None,
+        creations: 0,
         rollout: .None,
         next_rollout: id.RolloutId.first(),
         rollout_outbox: [],
@@ -281,6 +303,7 @@ pub fn State.new() -> State {
         current_replicas: 0,
         warning: "",
         warning_ready: false,
+        delete_scope: .Unknown,
         fetch_error: "",
         notice: .Quiet,
         log: LogView.new(),
@@ -319,6 +342,14 @@ pub fn State.target(s: State) -> Option<Target> {
     }
 }
 
+/// Whether what is listed can be deleted, as far as is known.
+pub fn State.can_delete(s: State) -> bool {
+    match s.target() {
+        .Some(target) => s.discovery.can_delete(target.place.context, target.resource),
+        .None => false,
+    }
+}
+
 /// What should be listed for this screen.
 pub fn State.listing(s: State) -> Option<Listing> {
     if s.page is .Contexts { return .Some(.Contexts) }
@@ -349,7 +380,10 @@ priv fn is_printable(code: u32) -> bool {
 
 /// Handles a key press and answers whether the app should quit.
 pub fn on_key(mut s: State, code: u32, mods: u8) -> bool {
-    if (mods & terminal.MOD_CTRL) != 0 { return code == 'c' }
+    if (mods & terminal.MOD_CTRL) != 0 {
+        if code == 'e' && s.mode == Mode.Create { form_to_yaml(mut s) }
+        return code == 'c'
+    }
     s.notice = .Quiet
     s.shell_asked = .None
     take_back_edit(mut s)
@@ -376,6 +410,7 @@ pub fn on_key(mut s: State, code: u32, mods: u8) -> bool {
         .History => on_history_key(mut s, code),
         .Image => on_image_key(mut s, code),
         .Edit => on_edit_key(mut s, code),
+        .Create => on_create_key(mut s, code),
         .Scale => on_scale_key(mut s, code),
         .Confirm => on_confirm_key(mut s, code),
         .Help => s.mode = .List,
@@ -394,9 +429,9 @@ priv fn is_current(s: State, listing: Listing) -> bool {
     }
 }
 
-priv fn is_pending_delete(s: State, place: Place, name: id.ObjectName) -> bool {
+priv fn is_pending_delete(s: State, target: Target, name: id.ObjectName) -> bool {
     match s.pending {
-        .Some(.DeletePod { place: p, name: n }) => p == place && n == name,
+        .Some(.Delete { target: t, name: n }) => t == target && n == name,
         _ => false,
     }
 }
@@ -455,9 +490,10 @@ pub fn apply(mut s: State, move msg: Msg) {
             if shown { s.log.learn(roster.clone()) }
             choose_shell(mut s, place, name, roster)
         }
-        .Owner { place, name, owner } => {
-            if s.mode == Mode.Confirm && is_pending_delete(s, place, name) {
-                s.warning = owner_note(owner)
+        .Standing { target, name, standing } => {
+            if s.mode == Mode.Confirm && is_pending_delete(s, target, name) {
+                s.warning = delete_warning(target.resource, standing)
+                if standing.scope != Scope.Unknown { s.delete_scope = standing.scope }
                 s.warning_ready = true
             }
         }
@@ -495,6 +531,11 @@ pub fn apply(mut s: State, move msg: Msg) {
             s.unfinished = std.u64.saturating_sub(s.unfinished, 1)
             if !hear_saved(mut s, error) { s.notice = .Problem { text: error.clone() } }
         }
+        .Drafted { attempt, text } => hear_draft(mut s, attempt, text),
+        .DraftFailed { attempt, error } => hear_draft_failed(mut s, attempt, error),
+        .CreateTried { attempt, outcome } => hear_create_tried(mut s, attempt, outcome),
+        .Created { attempt, place, made } => hear_created(mut s, attempt, place, made),
+        .CreateFailed { attempt, error } => hear_create_failed(mut s, attempt, error),
         .Editable { target, name, text } => hear_manifest(mut s, target, name, text, ""),
         .NotEditable { target, name, error } => hear_manifest(mut s, target, name, "", error),
         .EditTried { attempt, outcome } => hear_edit(mut s, attempt, outcome),

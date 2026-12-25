@@ -11,7 +11,10 @@ logins work as they are.
 - Open a shell, forward ports, view YAML, describe
 - See what each version of a workload changed, roll back to one, and undo that
 - Edit anything in your `$EDITOR`, and see what it would change before it is saved
-- Change an image, restart, scale and delete, and watch a rollout until it is done
+- Change an image, restart and scale, and watch a rollout until it is done
+- Create a namespace, deployment, service or config map from a short form, and
+  anything else from YAML
+- Delete anything, and see first what goes with it and what may bring it back
 
 ## Install
 

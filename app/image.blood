@@ -183,6 +183,8 @@ pub fn on_paste(mut s: State, text: str) {
             type_image(mut form, text)
             s.image_form = .Some(move form)
         }
+    } else if s.mode == Mode.Create {
+        paste_into_creation(mut s, text)
     } else if s.mode == Mode.Find {
         for c in text.trim().chars() {
             if is_printable(c) { on_find_key(mut s, c) }

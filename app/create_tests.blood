@@ -1,0 +1,240 @@
+namespace flow
+
+priv fn creating(s: State) -> str {
+    match s.create {
+        .None => "none",
+        .Some(form) => match form.stage {
+            .Filling => "filling",
+            .Drafting => "drafting",
+            .InEditor => "in editor",
+            .Trying => "trying",
+            .Ready { .. } => "ready",
+            .Refused { .. } => "refused",
+            .Making => "making",
+            .Made { .. } => "made",
+        },
+    }
+}
+
+/// Types each word into a field and goes to the next.
+priv fn fill(mut s: State, words: str) {
+    let first = true
+    for word in words.split(" ") {
+        if !first { let _ = press(mut s, terminal.KEY_TAB) }
+        first = false
+        type_text(mut s, word)
+    }
+}
+
+priv fn made(text: str, attempt: u64) -> Msg fails { std.Malformed } {
+    .Created { attempt, place: place_of("c1", "shop")?, made: parse_made(text) }
+}
+
+test "a creates a deployment from its list, and follows it" {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, 'a')
+    let app = drawn(mut s, 100, 24)
+    assert app.contains("Create deployment") && app.contains("namespace shop") && app.contains("context c1")
+    fill(mut s, "web nginx:1.27 3 80")
+    assert sent(mut s) == ""
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "make 1 c1 shop create deployment web --image=nginx:1.27 --replicas=3 --port=80"
+    assert creating(s) == "making" && s.unfinished == 1
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == ""
+    apply(mut s, made("deployment.apps/web\n", 1)?)
+    assert creating(s) == "none" && s.mode == Mode.List && s.unfinished == 0
+    assert s.rollout is .Some(rollout) && rollout.name == object("web")?
+}
+
+test "one replica and no port will do" {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, 'a')
+    fill(mut s, "web nginx")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "make 1 c1 shop create deployment web --image=nginx --replicas=1"
+}
+
+test "what is missing or wrong is said, and nothing is sent" {
+    for words in ["", "web", "web nginx:", "web nginx 1 0", "a/b nginx"] {
+        let s = on_workloads('2', "api")?
+        let _ = press(mut s, 'a')
+        fill(mut s, words)
+        let _ = press(mut s, terminal.KEY_ENTER)
+        assert sent(mut s) == "" && creating(s) == "filling"
+        if s.create is .Some(form) { assert !form.error.is_empty() }
+    }
+}
+
+test "a refusal keeps what was typed" {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, 'a')
+    fill(mut s, "web nginx")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    apply(mut s, .CreateFailed { attempt: 1, error: "web already exists" })
+    let app = drawn(mut s, 100, 24)
+    assert creating(s) == "filling" && s.unfinished == 0
+    assert app.contains("web already exists") && app.contains("nginx")
+}
+
+test "a new namespace can be switched to at once" {
+    let s = opened("api")?
+    let _ = press(mut s, 'n')
+    feed(mut s, "shop")
+    let _ = sent(mut s)
+    let _ = press(mut s, 'a')
+    type_text(mut s, "team-a")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "make 1 c1 shop create namespace team-a"
+    apply(mut s, made("namespace/team-a\n", 1)?)
+    assert creating(s) == "made" && drawn(mut s, 100, 24).contains("switch to it")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "rows c1 team-a pods" && creating(s) == "none"
+}
+
+test "x puts a service in front of the selected deployment" {
+    let s = on_workloads('2', "api db")?
+    let _ = press(mut s, 'x')
+    let _ = press(mut s, terminal.KEY_TAB)
+    let _ = press(mut s, terminal.KEY_TAB)
+    type_text(mut s, "80")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "make 1 c1 shop expose deployments/api --name=api --port=80 --target-port=80"
+    let t = on_workloads('3', "db")?
+    let _ = press(mut t, 'x')
+    assert t.mode == Mode.List
+}
+
+test "where a type has no form, a menu offers the others and YAML of that type" {
+    let s = opened("api")?
+    apply(mut s, .Types { context: id.ContextName.parse("c1")?, types: parse_types(WIDE_TYPES) })
+    let _ = press(mut s, 'a')
+    assert open_labels(s) == "deployment, service, config map, namespace, YAML"
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert creating(s) == "filling" && s.mode == Mode.Create
+    let t = opened("api")?
+    apply(mut t, .Types { context: id.ContextName.parse("c1")?, types: parse_types(WIDE_TYPES) })
+    let _ = go(mut t, "evens")
+    let _ = press(mut t, 'a')
+    type_text(mut t, "yaml")
+    let _ = press(mut t, terminal.KEY_ENTER)
+    assert t.editor is .Some(job) && job.text.contains("kind: Even")
+}
+
+test "nothing can be created before a cluster is chosen" {
+    let s = opened("api")?
+    let _ = press(mut s, 'c')
+    feed(mut s, "c1")
+    let _ = press(mut s, 'a')
+    assert s.mode == Mode.List && s.notice is .Hint { .. }
+}
+
+/// A form for `web` that was turned into YAML, now in the editor.
+priv fn drafting() -> State fails { std.Malformed } {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, 'a')
+    fill(mut s, "web nginx")
+    let _ = on_key(mut s, 'e', terminal.MOD_CTRL)
+    assert sent(mut s) == "draft 1 c1 shop create deployment web --image=nginx --replicas=1"
+    apply(mut s, .Drafted { attempt: 1, text: "kind: Deployment\n" })
+    assert creating(s) == "in editor" && after_change(s, false) is .Quit
+    let _ = sent(mut s)
+    s
+}
+
+test "a form can go on as YAML, which is tried and shown before y creates it" {
+    let s = drafting()?
+    editor_closed(mut s, .Written { text: "kind: Deployment\n" })
+    assert sent(mut s) == "try create 2 c1 shop; rows c1 shop deployments" && s.mode == Mode.Create
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == ""
+    apply(mut s, .CreateTried { attempt: 2, outcome: .Accepted { made: parse_made("deployment.apps/web\n") } })
+    assert drawn(mut s, 100, 24).contains("deployment.apps/web")
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "create from 3 c1 shop" && s.unfinished == 1
+    // The manifest may say something else than the form did.
+    assert !drawn(mut s, 100, 24).contains("replicas")
+    apply(mut s, made("deployment.apps/web\n", 3)?)
+    assert creating(s) == "none" && s.mode == Mode.List && s.rollout is .Some(_)
+}
+
+test "giving up in the editor leads back to the form" {
+    let s = drafting()?
+    editor_closed(mut s, .GaveUp)
+    assert creating(s) == "filling" && s.mode == Mode.Create
+}
+
+test "refused YAML can be edited again, and is not thrown away by one esc" {
+    let s = drafting()?
+    editor_closed(mut s, .Written { text: "kindd: x\n" })
+    apply(mut s, .CreateTried { attempt: 2, outcome: .Refused { error: "unknown field" } })
+    assert drawn(mut s, 100, 24).contains("unknown field")
+    let _ = press(mut s, 'y')
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert creating(s) == "refused"
+    let _ = press(mut s, 'e')
+    assert s.editor is .Some(job) && job.text == "kindd: x\n"
+    editor_closed(mut s, .GaveUp)
+    apply(mut s, .CreateTried { attempt: 3, outcome: .Untried })
+    assert creating(s) == "ready"
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert creating(s) == "none" && s.mode == Mode.List
+}
+
+test "a skeleton left as it was creates nothing" {
+    let s = opened("api")?
+    let _ = press(mut s, 'a')
+    type_text(mut s, "yaml")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    if s.editor is .Some(job) {
+        let same = job.text.clone()
+        editor_closed(mut s, .Written { text: same })
+    } else { assert false }
+    assert creating(s) == "none" && s.mode == Mode.List && !sent(mut s).contains("create")
+}
+
+test "a config map goes on in the editor" {
+    let s = opened("api")?
+    let _ = go(mut s, "configmaps")
+    let _ = press(mut s, 'a')
+    type_text(mut s, "conf")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "draft 1 c1 shop create configmap conf"
+    apply(mut s, .Drafted { attempt: 1, text: "kind: ConfigMap\n" })
+    assert s.editor is .Some(job) && job.text.contains("data:")
+}
+
+test "leaving while it is being made still tells how it went" {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, 'a')
+    fill(mut s, "web nginx")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = press(mut s, 'a')
+    apply(mut s, .CreateFailed { attempt: 1, error: "quota" })
+    assert s.notice is .Problem { .. } && s.unfinished == 0
+    if s.create is .Some(form) { assert form.error.is_empty() } else { assert false }
+}
+
+test "a draft that arrives too late opens no editor" {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, 'a')
+    fill(mut s, "web nginx")
+    let _ = on_key(mut s, 'e', terminal.MOD_CTRL)
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    apply(mut s, .Drafted { attempt: 1, text: "kind: Deployment\n" })
+    assert s.editor is .None
+}
+
+test "an image can be pasted, and fits any screen" {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, 'a')
+    fill(mut s, "web ")
+    on_paste(mut s, " r.io/web:2\n")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s).contains("--image=r.io/web:2 ")
+    for size in [(60u16, 12u16), (24u16, 8u16), (3u16, 3u16), (1u16, 1u16)] {
+        let _ = drawn(mut s, size.0, size.1)
+    }
+}

@@ -67,7 +67,6 @@ test "every cluster command pins the context and namespace" {
     let deployments = Target { place: shop()?, resource: .Deployments }
     assert joined(rows_args(deployments)) == "--context c1 --request-timeout=15s -n shop get deployments"
     assert joined(yaml_args(target, object("api-1")?)) == "--context c1 --request-timeout=15s -n shop get pods api-1 -o yaml"
-    assert joined(delete_pod_args(shop()?, object("api-1")?)) == "--context c1 --request-timeout=15s -n shop delete pods api-1 --wait=false"
 }
 
 test "restart and scale address the workload by type and name" {

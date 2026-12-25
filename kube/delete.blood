@@ -1,0 +1,103 @@
+/// Deleting any object, and what to know about it first.
+namespace flow
+
+/// Whether an object is in a namespace. kubectl takes one either way.
+@derive(std.Eq, Copy)
+pub enum Scope {
+    Unknown
+    InNamespace
+    Cluster
+}
+
+/// What an object's metadata tells about deleting it.
+pub struct Standing {
+    owner: Owner
+    /// A tool that manages it and may put it back.
+    keeper: Option<str>
+    scope: Scope
+}
+
+/// Only the metadata, so that a secret's values are never read.
+pub fn standing_args(target: Target, name: id.ObjectName) -> Vec<str> {
+    place_args(target.place, ["get", target.resource.kubectl(), name.as_str(), "-o", "jsonpath={.metadata}"])
+}
+
+/// Does not wait until it is gone, which finalizers can put off for long.
+pub fn delete_args(target: Target, name: id.ObjectName) -> Vec<str> {
+    place_args(target.place, ["delete", target.resource.kubectl(), name.as_str(), "--wait=false"])
+}
+
+pub fn Standing.unknown() -> Standing {
+    Standing { owner: .Unknown, keeper: .None, scope: .Unknown }
+}
+
+priv fn first_owner(metadata: std.json.Value) -> Owner {
+    if metadata.get_view("ownerReferences") is .Some(owners) {
+        if owners.at_view(0) is .Some(owner) {
+            return parse_owner("${text_in(owner, ["kind"]) ?? ""}/${text_in(owner, ["name"]) ?? ""}")
+        }
+    }
+    .Nobody
+}
+
+/// Reads what `standing_args` prints.
+pub fn read_standing(metadata: str) -> Standing {
+    let root = try { std.json.Value.parse("{\"metadata\":$metadata}")? } catch {
+        std.json.Bad { .. } => return Standing.unknown(),
+    }
+    match root.get_view("metadata") {
+        .Some(inner) => Standing {
+            owner: first_owner(inner),
+            keeper: keeper_of(root),
+            scope: if text_in(inner, ["namespace"]) is .Some(_) { .InNamespace } else { .Cluster },
+        },
+        .None => Standing.unknown(),
+    }
+}
+
+/// What is known of a type's scope without asking.
+pub fn Resource.scope(r: Resource) -> Scope {
+    match r {
+        .Namespaces => .Cluster,
+        .Custom { .. } => .Unknown,
+        _ => .InNamespace,
+    }
+}
+
+/// What else is lost with an object.
+priv fn loss_note(resource: Resource) -> str {
+    match resource {
+        .Namespaces => "EVERYTHING in this namespace will be deleted too.",
+        .Deployments => "Its pods will be deleted too.",
+        .StatefulSets => "Its pods will be deleted too. Its volume claims usually stay.",
+        .Pods => "",
+        .PodsOf { .. } => "",
+        .Custom { name } => custom_loss_note(name.as_str().split(".")[0]),
+    }
+}
+
+/// `kind` is without its group, and may be a short name.
+priv fn custom_loss_note(kind: str) -> str {
+    for volume in ["persistentvolumeclaims", "persistentvolumeclaim", "pvc", "persistentvolumes", "persistentvolume", "pv"] {
+        if kind == volume { return "The data in it may be lost." }
+    }
+    for definition in ["customresourcedefinitions", "customresourcedefinition", "crds", "crd"] {
+        if kind == definition { return "Every object of this type, in every namespace, will be deleted too." }
+    }
+    "Anything it owns will be deleted too."
+}
+
+priv fn return_note(standing: Standing) -> str {
+    if standing.keeper is .Some(keeper) { return "$keeper manages this, and may put it back." }
+    match standing.owner {
+        .Nobody => "It will NOT come back by itself.",
+        .Replaces { label } => "$label owns this, and may put it back.",
+        .MayNotReplace { label } => "$label owns this, and may put it back.",
+        .Unknown => "Could not check what manages it; it may not come back.",
+    }
+}
+
+pub fn delete_warning(resource: Resource, standing: Standing) -> str {
+    if resource.is_pods() { return owner_note(standing.owner) }
+    "${loss_note(resource)}\n${return_note(standing)}"
+}

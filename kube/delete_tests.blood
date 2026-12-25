@@ -1,0 +1,44 @@
+namespace flow
+
+priv fn warning_for(kind: str, metadata: str) -> str fails { std.Malformed } {
+    delete_warning(Resource.parse(kind)?, read_standing(metadata))
+}
+
+test "anything is deleted by its type and name, from its own place" {
+    for each in [("po", "pods"), ("deploy", "deployments"), ("ns", "namespaces"), ("certificates.cert-manager.io", "certificates.cert-manager.io")] {
+        let target = Target { place: shop()?, resource: Resource.parse(each.0)? }
+        assert joined(delete_args(target, object("x")?)) == "--context c1 --request-timeout=15s -n shop delete ${each.1} x --wait=false"
+        assert joined(standing_args(target, object("x")?)) == "--context c1 --request-timeout=15s -n shop get ${each.1} x -o jsonpath={.metadata}"
+    }
+}
+
+test "an object's metadata tells its scope" {
+    assert read_standing(r#"{"name":"a","namespace":"shop"}"#).scope is .InNamespace
+    assert read_standing(r#"{"name":"a"}"#).scope is .Cluster
+    assert read_standing("not json").scope is .Unknown
+}
+
+test "a pod's warning is about its owner" {
+    assert warning_for("pods", r#"{"namespace":"shop","ownerReferences":[{"kind":"ReplicaSet","name":"api-1"}]}"#)? == "ReplicaSet/api-1 will create a replacement."
+    assert warning_for("pods", r#"{"namespace":"shop"}"#)?.contains("NOT come back")
+    assert warning_for("pods", "")?.contains("Could not check")
+}
+
+test "the warning tells what goes along" {
+    let plain = r#"{"namespace":"shop"}"#
+    assert warning_for("deployments", plain)?.contains("Its pods")
+    assert warning_for("statefulsets", plain)?.contains("volume claims")
+    assert warning_for("namespaces", "{}")?.contains("EVERYTHING in this namespace")
+    assert warning_for("pvc", plain)?.contains("data")
+    assert warning_for("customresourcedefinitions.apiextensions.k8s.io", "{}")?.contains("in every namespace")
+    assert warning_for("jobs", plain)?.contains("it owns")
+}
+
+test "the warning tells who may bring it back" {
+    let argo = r#"{"namespace":"shop","labels":{"argocd.argoproj.io/instance":"x"}}"#
+    assert warning_for("deployments", argo)?.contains("Argo CD manages this, and may put it back.")
+    let owned = r#"{"namespace":"shop","ownerReferences":[{"kind":"Deployment","name":"api"}]}"#
+    assert warning_for("replicasets", owned)?.contains("Deployment/api owns this, and may put it back.")
+    assert warning_for("services", r#"{"namespace":"shop"}"#)?.contains("will NOT come back")
+    assert warning_for("services", "")?.contains("Could not check")
+}

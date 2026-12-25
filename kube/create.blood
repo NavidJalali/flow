@@ -1,0 +1,140 @@
+/// Creating objects: simple ones from a few words, any other from a manifest.
+/// Always with kubectl's `create`, which refuses to touch what is there already.
+namespace flow
+
+/// All that kubectl needs to make one simple object.
+pub enum Recipe {
+    Namespace { ns: id.Namespace }
+    Deployment { name: id.ObjectName, image: id.ImageRef, replicas: u64, port: Option<id.Port> }
+    /// Leads to the pods of a deployment, whose selector kubectl looks up.
+    Service { name: id.ObjectName, of: id.ObjectName, port: id.Port, to: id.Port }
+    ConfigMap { name: id.ObjectName }
+}
+
+/// An object that was made, or would be.
+pub struct Made {
+    /// With its group, as in `deployment.apps`.
+    kind: str
+    name: id.ObjectName
+}
+
+/// What the cluster said of a manifest it was only asked to try.
+pub enum CreateTrial {
+    Accepted { made: Vec<Made> }
+    /// Something in the cluster cannot tell without making it.
+    Untried
+    Refused { error: str }
+}
+
+priv fn recipe_words(recipe: Recipe) -> Vec<str> {
+    match recipe {
+        .Namespace { ns } => owned(["create", "namespace", ns.as_str()]),
+        .ConfigMap { name } => owned(["create", "configmap", name.as_str()]),
+        .Deployment { name, image, replicas, port } => {
+            let words = owned(["create", "deployment", name.as_str(), "--image=${image.as_str()}", "--replicas=$replicas"])
+            if port is .Some(open) { words.push("--port=${open.as_str()}") }
+            words
+        }
+        .Service { name, of, port, to } =>
+            owned(["expose", "deployments/${of.as_str()}", "--name=${name.as_str()}", "--port=${port.as_str()}", "--target-port=${to.as_str()}"]),
+    }
+}
+
+pub fn make_args(place: Place, recipe: Recipe) -> Vec<str> {
+    let args = place_args(place, recipe_words(recipe))
+    args.push("-o")
+    args.push("name")
+    args
+}
+
+/// Prints the manifest instead of making the object.
+pub fn draft_args(place: Place, recipe: Recipe) -> Vec<str> {
+    let args = place_args(place, recipe_words(recipe))
+    args.push("--dry-run=client")
+    args.push("-o")
+    args.push("yaml")
+    args
+}
+
+pub fn create_args(place: Place) -> Vec<str> { place_args(place, ["create", "-f", "-", "-o", "name"]) }
+pub fn try_create_args(place: Place) -> Vec<str> { place_args(place, ["create", "-f", "-", "--dry-run=server", "-o", "name"]) }
+
+/// Reads the `kind/name` lines that `-o name` prints.
+pub fn parse_made(text: str) -> Vec<Made> {
+    let out: Vec<Made> = []
+    for line in text.lines() {
+        let parts = line.trim().split("/")
+        if parts.len() != 2 { continue }
+        if (try id.ObjectName.parse(parts[1])).ok() is .Some(name) { out.push(Made { kind: parts[0].clone(), name: name.clone() }) }
+    }
+    out
+}
+
+pub fn Made.as_str(m: Made) -> str { "${m.kind}/${m.name.as_str()}" }
+
+/// The workload it is, if its rollout can be followed.
+pub fn Made.workload(m: Made) -> Option<Workload> {
+    match m.kind {
+        "deployment.apps" => .Some(.Deployment),
+        "statefulset.apps" => .Some(.StatefulSet),
+        _ => .None,
+    }
+}
+
+pub fn made_words(made: Vec<Made>) -> str {
+    let out: Vec<str> = []
+    for each in made {
+        out.push(each.as_str())
+    }
+    std.text.join(out, ", ")
+}
+
+/// Without the empty settings that kubectl prints for a new object.
+pub fn tidy_draft(text: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        let words = line.trim()
+        if words == "creationTimestamp: null" || words == "status: {}" || words == "strategy: {}" { continue }
+        out.push("$line\n")
+    }
+    out
+}
+
+/// The start of a manifest, of a type if it is known.
+pub fn skeleton(of: Option<ClusterType>) -> str {
+    let (version, kind) = match of {
+        .Some(found) => (found.version.as_str(), found.kind.as_str()),
+        .None => ("", ""),
+    }
+    "apiVersion: $version\nkind: $kind\nmetadata:\n  name: \n"
+}
+
+priv fn draft(kubectl: Kubectl, attempt: u64, place: Place, recipe: Recipe) -> Msg needs { std.sys.Process } {
+    try { Msg.Drafted { attempt, text: tidy_draft(capture(kubectl, draft_args(place, recipe))?) } } catch {
+        KubectlError { message } => .DraftFailed { attempt, error: message },
+    }
+}
+
+/// One object is made whole or not at all, so it is not tried first.
+priv fn make(kubectl: Kubectl, attempt: u64, place: Place, recipe: Recipe) -> Msg needs { std.sys.Process } {
+    try { Msg.Created { attempt, place: place.clone(), made: parse_made(capture(kubectl, make_args(place, recipe))?) } } catch {
+        KubectlError { message } => .CreateFailed { attempt, error: message },
+    }
+}
+
+priv fn try_create(kubectl: Kubectl, attempt: u64, place: Place, text: str) -> Msg needs { std.sys.Process, std.sys.Clock } {
+    let outcome = try { CreateTrial.Accepted { made: parse_made(feed_kubectl(kubectl, try_create_args(place), text)?) } } catch {
+        KubectlError { message } => if message.contains("does not support dry run") { .Untried } else { .Refused { error: message } },
+    }
+    .CreateTried { attempt, outcome }
+}
+
+priv fn create_from(kubectl: Kubectl, attempt: u64, place: Place, text: str) -> Msg needs { std.sys.Process, std.sys.Clock } {
+    try { Msg.Created { attempt, place: place.clone(), made: parse_made(feed_kubectl(kubectl, create_args(place), text)?) } } catch {
+        KubectlError { message } => {
+            // kubectl makes them one by one, and goes on after a refusal.
+            let several = text.contains("\n---") || text.contains("kind: List")
+            .CreateFailed { attempt, error: if several { "Some of these may have been created.\n$message" } else { message } }
+        }
+    }
+}

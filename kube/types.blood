@@ -6,9 +6,14 @@ pub struct ClusterType {
     /// What to ask kubectl for; includes the group if the plain name is taken.
     name: id.ResourceName
     singular: id.ResourceName
+    /// What manifests call it.
+    kind: id.KindName
+    version: id.ApiVersion
     short_names: Vec<id.ResourceName>
     /// `None` for Kubernetes' core types.
     group: Option<id.ApiGroup>
+    /// Whether the cluster has a way to delete one, not whether the user may.
+    deletable: bool
 }
 
 /// How far flow is with learning the types of the open context.
@@ -26,6 +31,51 @@ pub fn Discovery.is_of(d: Discovery, context: id.ContextName) -> bool {
         .Failed { context: of, error: _ } => of == context,
         .Found { context: of, types: _ } => of == context,
     }
+}
+
+priv fn ClusterType.is_called(t: ClusterType, name: str) -> bool {
+    if t.name.as_str() == name || t.singular.as_str() == name { return true }
+    for short in t.short_names {
+        if short.as_str() == name { return true }
+    }
+    false
+}
+
+/// What is known of a type, if the cluster named it.
+pub fn Discovery.type_of(d: Discovery, context: id.ContextName, resource: Resource) -> Option<ClusterType> {
+    if d is .Found { context: of, types } {
+        if of != context { return .None }
+        let name = resource.kubectl()
+        for each in types {
+            if each.is_called(name) { return .Some(each.clone()) }
+        }
+    }
+    .None
+}
+
+/// Whether objects of a type can be deleted. True while that is not known: the
+/// cluster refuses what it cannot do.
+pub fn Discovery.can_delete(d: Discovery, context: id.ContextName, resource: Resource) -> bool {
+    let known = false
+    if d is .Found { context: of, types } {
+        if of != context { return true }
+        let name = resource.kubectl()
+        for each in types {
+            if each.is_called(name) {
+                if each.deletable { return true }
+                known = true
+            }
+        }
+    }
+    !known
+}
+
+/// kubectl writes `get,list`, and older ones `[get list]`.
+priv fn has_verb(cell: str, verb: str) -> bool {
+    for word in cell.replace("[", "").replace("]", "").replace(",", " ").split(" ") {
+        if word == verb { return true }
+    }
+    false
 }
 
 priv fn position_of(columns: Vec<str>, title: str) -> u64 fails { std.Malformed } {
@@ -55,6 +105,7 @@ priv fn read_types(table: Table) -> Vec<ClusterType> fails { std.Malformed } {
     let short = position_of(table.columns, "SHORTNAMES")?
     let version = position_of(table.columns, "APIVERSION")?
     let kind = position_of(table.columns, "KIND")?
+    let verbs = (try position_of(table.columns, "VERBS")).ok()
     let uses: Map<str, u64> = Map.new()
     for row in table.rows {
         let before = uses.lookup(row.cells[name]) ?? 0
@@ -71,8 +122,14 @@ priv fn read_types(table: Table) -> Vec<ClusterType> fails { std.Malformed } {
             out.push(ClusterType {
                 name: id.ResourceName.parse(full)?,
                 singular: id.ResourceName.parse(std.text.ascii_lower_str(row.cells[kind]))?,
+                kind: id.KindName.parse(row.cells[kind])?,
+                version: id.ApiVersion.parse(row.cells[version])?,
                 short_names: short_names_of(row.cells[short])?,
                 group,
+                deletable: match verbs {
+                    .Some(column) => has_verb(row.cells[column], "delete"),
+                    .None => true,
+                },
             })
         } catch {
             // Not a type kubectl could be asked for.

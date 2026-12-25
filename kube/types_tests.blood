@@ -134,3 +134,24 @@ test "a long group never crowds out the type's name" {
     render(mut s, mut app)
     assert app.contains("validatingadmissionpolicies")
 }
+
+/// What `-o wide` adds, as newer and older kubectls write it.
+priv const WIDE_TYPES: str = "NAME                SHORTNAMES   APIVERSION   NAMESPACED   KIND              VERBS                                      CATEGORIES\nservices            svc          v1           true         Service           create,delete,deletecollection,get,list    all\ncomponentstatuses   cs           v1           false        ComponentStatus   get,list                                   \nodds                             odd.dev/v1   true         Odd               [deletecollection get list]                \nevens                            odd.dev/v1   true         Even              [create delete get list]                   \n"
+
+test "what cannot be deleted is learned from the verbs" {
+    let c1 = id.ContextName.parse("c1")?
+    let found: Discovery = .Found { context: c1.clone(), types: parse_types(WIDE_TYPES) }
+    for each in [("services", true), ("svc", true), ("evens", true), ("componentstatuses", false), ("componentstatus", false), ("cs", false), ("odds", false), ("unheard-of", true)] {
+        assert found.can_delete(c1, Resource.parse(each.0)?) == each.1
+    }
+}
+
+test "until its verbs are known, a type counts as deletable" {
+    let c1 = id.ContextName.parse("c1")?
+    let services = Resource.parse("services")?
+    assert Discovery.NotAsked.can_delete(c1, services)
+    let plain: Discovery = .Found { context: c1.clone(), types: parse_types(TYPES) }
+    assert plain.can_delete(c1, services)
+    let other: Discovery = .Found { context: id.ContextName.parse("c2")?, types: parse_types(WIDE_TYPES) }
+    assert other.can_delete(c1, Resource.parse("componentstatuses")?)
+}

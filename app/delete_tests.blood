@@ -1,0 +1,67 @@
+namespace flow
+
+priv fn learned(mut s: State, resource: str, name: str, metadata: str) fails { std.Malformed } {
+    let target = Target { place: place_of("c1", "shop")?, resource: Resource.parse(resource)? }
+    apply(mut s, .Standing { target, name: object(name)?, standing: read_standing(metadata) })
+}
+
+test "anything listed can be deleted, once it was looked at and confirmed" {
+    for kind in ["pods", "deployments", "statefulsets", "namespaces", "services", "certificates.cert-manager.io"] {
+        let s = opened("api")?
+        let _ = go(mut s, kind)
+        feed(mut s, "x y")
+        let _ = sent(mut s)
+        let _ = press(mut s, 'd')
+        assert sent(mut s) == "standing c1 shop $kind x"
+        let _ = press(mut s, 'y')
+        assert sent(mut s) == "" && s.mode == Mode.Confirm
+        learned(mut s, kind, "x", "{}")?
+        let _ = press(mut s, 'y')
+        assert sent(mut s) == "delete c1 shop $kind x"
+        assert s.mode == Mode.List && s.unfinished == 1
+    }
+}
+
+test "an answer about something else does not unlock the question" {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, 'd')
+    let _ = sent(mut s)
+    learned(mut s, "statefulsets", "api", "{}")?
+    learned(mut s, "deployments", "db", "{}")?
+    assert !s.warning_ready
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == ""
+}
+
+test "what the cluster does not let be deleted is not offered, and says so" {
+    let s = opened("api")?
+    apply(mut s, .Types { context: id.ContextName.parse("c1")?, types: parse_types(WIDE_TYPES) })
+    let _ = go(mut s, "componentstatuses")
+    feed(mut s, "etcd-0")
+    let _ = sent(mut s)
+    let _ = press(mut s, 'd')
+    assert s.mode == Mode.List && sent(mut s) == "" && s.notice is .Hint { .. }
+    let _ = press(mut s, ' ')
+    assert !open_labels(s).contains("Delete")
+}
+
+test "the question names the type, and a namespace only for what is in one" {
+    let s = opened("api")?
+    let _ = go(mut s, "clusterroles")
+    feed(mut s, "admin")
+    let _ = press(mut s, 'd')
+    assert drawn(mut s, 100, 24).contains("namespace shop, if it is in one")
+    learned(mut s, "clusterroles", "admin", "{}")?
+    let app = drawn(mut s, 100, 24)
+    assert app.contains("Delete clusterroles/admin?") && app.contains("context c1")
+    assert app.contains("not in a namespace") && !app.contains("namespace shop, if")
+    let t = opened("api")?
+    let _ = press(mut t, 'n')
+    feed(mut t, "billing")
+    let _ = press(mut t, 'd')
+    let asked = drawn(mut t, 100, 24)
+    assert asked.contains("Delete namespace billing?") && asked.contains("not in a namespace")
+    let w = on_workloads('2', "api")?
+    let _ = press(mut w, 'd')
+    assert drawn(mut w, 100, 24).contains("Delete deployment api?")
+}

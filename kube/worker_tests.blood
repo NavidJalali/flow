@@ -23,7 +23,7 @@ priv fn summary(msg: Msg) -> str {
             .Known { found } => "containers ${name.as_str()} ${found.all.len()}",
             .Failed { error } => "containers-failed: $error",
         },
-        .Owner { place, name, owner } => owner_note(owner),
+        .Standing { target, name: _, standing } => delete_warning(target.resource, standing),
         .Done { note } => "done: $note",
         .RolloutBegan { note, .. } => "began: $note",
         .Past { name, past, .. } => "past ${name.as_str()} ${past.versions.len()}",
@@ -62,7 +62,7 @@ test "reads a manifest and the owner of a pod" {
     provide { std.sys.Host } {
         let name = id.ObjectName.parse("api-7d9f-2xkqp")?
         assert answer(.Yaml { target: pods("shop")?, name: name.clone() }) == "yaml api-7d9f-2xkqp 5"
-        assert answer(.Owner { place: demo("shop")?, name }) == "ReplicaSet/api-7d9f will create a replacement."
+        assert answer(.Standing { target: pods("shop")?, name }) == "ReplicaSet/api-7d9f will create a replacement."
     }
 }
 
@@ -70,7 +70,9 @@ test "deletes, restarts and scales with exactly the expected commands" {
     provide { std.sys.Host } {
         let pod = id.ObjectName.parse("api-1")?
         let api = id.ObjectName.parse("api")?
-        assert answer(.DeletePod { place: demo("shop")?, name: pod }) == "done: Deleted api-1"
+        assert answer(.Delete { target: pods("shop")?, name: pod }) == "done: Deleting api-1"
+        let web = Target { place: demo("shop")?, resource: Resource.parse("services")? }
+        assert answer(.Delete { target: web, name: id.ObjectName.parse("web")? }) == "done: Deleting web"
         assert answer(.Restart { place: demo("shop")?, workload: .Deployment, name: api.clone() }) == "began: Restarting api"
         assert answer(.Scale { place: demo("shop")?, workload: .Deployment, name: api, replicas: 5 }) == "began: Scaling api to 5"
     }

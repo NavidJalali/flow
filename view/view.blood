@@ -167,7 +167,7 @@ priv fn hint(mut hints: Vec<Hint>, key: str, label: str) {
 /// What `enter` does to the selected row, in lower case.
 priv fn enter_word(s: State) -> Option<str> {
     if s.selected is .Some(on) {
-        for each in actions_for(s.page, on) {
+        for each in actions_for(s.page, on, false) {
             if each.key == terminal.KEY_ENTER {
                 return .Some(match each.label {
                     "Use" => "use",
@@ -248,6 +248,8 @@ priv fn hints_for(s: State) -> Vec<Hint> {
             if !edit.rows.is_empty() { hint(mut hints, "j/k", "scroll") }
         }
         hint(mut hints, "esc", "discard")
+    } else if s.mode == Mode.Create {
+        if s.create is .Some(form) { creation_hints(form, mut hints) }
     } else if s.mode == Mode.Image {
         hint(mut hints, "enter", "check and ask")
         if s.image_form is .Some(form) {
@@ -274,6 +276,7 @@ priv fn hints_for(s: State) -> Vec<Hint> {
         hint(mut hints, "o", "sort")
         hint(mut hints, "space", "actions")
         hint(mut hints, ":", "go to")
+        hint(mut hints, "a", "create")
         if s.page is .Of(.PodsOf { .. }) { hint(mut hints, "esc", "back") }
         hint(mut hints, "?", "help")
     } else if s.mode == Mode.Menu {
@@ -341,9 +344,30 @@ priv fn kind_word(workload: Workload) -> str {
     }
 }
 
+/// An object to be deleted, with its type.
+priv fn object_words(resource: Resource, name: id.ObjectName) -> str {
+    match resource {
+        .Namespaces => "namespace ${name.as_str()}",
+        .Custom { name: kind } => "${kind.as_str()}/${name.as_str()}",
+        _ => match resource.workload() {
+            .Some(workload) => "${kind_word(workload)} ${name.as_str()}",
+            .None => "pod ${name.as_str()}",
+        },
+    }
+}
+
+/// Where the change is made. Only a deletion can be of something outside namespaces.
+priv fn where_words(s: State, request: Request, ns: id.Namespace) -> str {
+    if request is .Delete { .. } {
+        if s.delete_scope == Scope.Cluster { return "not in a namespace: the whole cluster has it" }
+        if s.delete_scope == Scope.Unknown { return "namespace ${ns.as_str()}, if it is in one" }
+    }
+    "namespace ${ns.as_str()}"
+}
+
 priv fn headline(request: Request) -> Option<Headline> {
     match request {
-        .DeletePod { place, name } => .Some(Headline { title: "Delete pod ${name.as_str()}?", place: place.clone() }),
+        .Delete { target, name } => .Some(Headline { title: "Delete ${object_words(target.resource, name)}?", place: target.place.clone() }),
         .Restart { place, workload, name } =>
             .Some(Headline { title: "Restart ${kind_word(workload)} ${name.as_str()}?", place: place.clone() }),
         .Scale { place, workload, name, replicas: _ } =>
@@ -362,7 +386,7 @@ priv fn draw_confirm(s: State, screen_width: u64, mut v: tui.View<Msg>) {
         if headline(request) is .Some(head) {
             v.overlay("confirm", dialog_box(th)) { v =>
                 v.text_untrusted(head.title, strong(th.title))
-                v.text_untrusted("namespace ${head.place.ns.as_str()}", pen(th.quiet))
+                v.text_untrusted(where_words(s, request, head.place.ns), pen(th.quiet))
                 v.text_untrusted("context ${head.place.context.as_str()}", pen(th.quiet))
                 v.text(" ")
                 let room = std.num.max(std.num.min(std.u64.saturating_sub(screen_width, 8), 90), 1)
@@ -404,7 +428,7 @@ priv fn draw_help(mut v: tui.View<Msg>) {
         "v  y  D         vitals, YAML, describe with events",
         "s               open a shell in a pod",
         "p  P            forward a port, list the forwards",
-        "d               delete pod",
+        "a  x  d         create, expose a deployment, delete",
         "e  h  i         edit, history and rollback, change image",
         "r  s            restart, scale a workload",
         "u  esc          undo a rollout, hide its progress",
@@ -472,6 +496,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
         .Scale => draw_scale(s, mut v),
         .Help => draw_help(mut v),
         .Image => draw_image_form(s, full, mut v),
+        .Create => draw_creation(s, full, mut v),
         .Forward => draw_forward_form(s, full, mut v),
         .Forwards => draw_forwards(s, full, screen, mut v),
         .Menu => {

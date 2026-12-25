@@ -212,7 +212,7 @@ pub fn Resource.kubectl(r: Resource) -> str {
     }
 }
 
-/// Whether the rows are pods, which can be deleted.
+/// Whether the rows are pods.
 pub fn Resource.is_pods(r: Resource) -> bool {
     r is .Pods || r is .PodsOf { .. }
 }
@@ -341,10 +341,6 @@ pub fn label_selector(json: str) -> str fails { std.Malformed } {
     std.text.join(parts, ",")
 }
 
-pub fn delete_pod_args(place: Place, name: id.ObjectName) -> Vec<str> {
-    place_args(place, ["delete", "pods", name.as_str(), "--wait=false"])
-}
-
 pub fn restart_args(place: Place, workload: Workload, name: id.ObjectName) -> Vec<str> {
     place_args(place, ["rollout", "restart", "${workload.kubectl()}/${name.as_str()}"])
 }
@@ -353,15 +349,13 @@ pub fn scale_args(place: Place, workload: Workload, name: id.ObjectName, replica
     place_args(place, ["scale", "${workload.kubectl()}/${name.as_str()}", "--replicas=$replicas"])
 }
 
-pub fn owner_args(place: Place, name: id.ObjectName) -> Vec<str> {
-    let path = "jsonpath={.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}"
-    place_args(place, ["get", "pods", name.as_str(), "-o", path])
-}
-
+/// Wide, for what can be done with each type.
 pub fn types_args(context: id.ContextName) -> Vec<str> {
     let args = base_args(context)
     args.push("api-resources")
     args.push("--verbs=list")
+    args.push("-o")
+    args.push("wide")
     args
 }
 
@@ -390,7 +384,7 @@ pub fn lines_of(text: str, prefix: str) -> Vec<str> {
     out
 }
 
-/// Reads the `Kind/name` that `owner_args` prints.
+/// Reads an owner written as `Kind/name`.
 pub fn parse_owner(text: str) -> Owner {
     let label = text.trim()
     if label == "/" || label.is_empty() { return .Nobody }

@@ -13,9 +13,9 @@ priv fn describe(req: Request) -> str {
         .Yaml { target, name } => "yaml ${target.resource.kubectl()} ${name.as_str()}",
         .Describe { target, name } => "describe ${target.resource.kubectl()} ${name.as_str()}",
         .Containers { place, name } => "containers ${at(place)} ${name.as_str()}",
-        .Owner { place, name } => "owner ${at(place)} ${name.as_str()}",
+        .Standing { target, name } => "standing ${at(target.place)} ${target.resource.kubectl()} ${name.as_str()}",
         .Ports { place, kind, name } => "ports ${at(place)} ${kind.kubectl()}/${name.as_str()}",
-        .DeletePod { place, name } => "delete ${at(place)} ${name.as_str()}",
+        .Delete { target, name } => "delete ${at(target.place)} ${target.resource.kubectl()} ${name.as_str()}",
         .Restart { place, workload, name } => "restart ${at(place)} ${workload.kubectl()} ${name.as_str()}",
         .Scale { place, workload, name, replicas } =>
             "scale ${at(place)} ${workload.kubectl()} ${name.as_str()} $replicas",
@@ -27,6 +27,10 @@ priv fn describe(req: Request) -> str {
         .ReadForEdit { target, name } => "read ${target.resource.kubectl()} ${name.as_str()}",
         .TryEdit { target, name, attempt, .. } => "try edit $attempt ${target.resource.kubectl()} ${name.as_str()}",
         .SaveEdit { target, name, .. } => "save ${target.resource.kubectl()} ${name.as_str()}",
+        .Draft { attempt, place, recipe } => "draft $attempt ${at(place)} ${std.text.join(recipe_words(recipe), " ")}",
+        .Make { attempt, place, recipe } => "make $attempt ${at(place)} ${std.text.join(recipe_words(recipe), " ")}",
+        .TryCreate { attempt, place, .. } => "try create $attempt ${at(place)}",
+        .CreateFrom { attempt, place, .. } => "create from $attempt ${at(place)}",
         .TryImage { place, workload, name, container, image } =>
             "try ${at(place)} ${workload.kubectl()} ${name.as_str()} ${container.as_str()}=${image.as_str()}",
     }
@@ -66,8 +70,8 @@ priv fn selected_name(s: State) -> str {
 }
 
 priv fn owner_arrives(mut s: State, name: str, owner: str) fails { std.Malformed } {
-    let place = place_of("c1", "shop")?
-    apply(mut s, .Owner { place, name: object(name)?, owner: parse_owner(owner) })
+    let target = Target { place: place_of("c1", "shop")?, resource: .Pods }
+    apply(mut s, .Standing { target, name: object(name)?, standing: Standing { owner: parse_owner(owner), keeper: .None, scope: .InNamespace } })
 }
 
 priv fn sent(mut s: State) -> str {
@@ -148,7 +152,7 @@ test "the selection follows the object when rows move" {
 test "deleting a pod waits for its owner and then an explicit y" {
     let s = opened("api db")?
     let _ = press(mut s, 'd')
-    assert sent(mut s) == "owner c1 shop api"
+    assert sent(mut s) == "standing c1 shop pods api"
     let _ = press(mut s, 'y')
     assert sent(mut s) == ""
     owner_arrives(mut s, "api", "ReplicaSet/api-1")?
@@ -156,7 +160,7 @@ test "deleting a pod waits for its owner and then an explicit y" {
     let _ = press(mut s, terminal.KEY_ENTER)
     assert sent(mut s) == ""
     let _ = press(mut s, 'y')
-    assert sent(mut s) == "delete c1 shop api"
+    assert sent(mut s) == "delete c1 shop pods api"
     assert s.mode == Mode.List
 }
 
@@ -178,7 +182,7 @@ test "the confirmed object is the one named in the dialog, even if rows change" 
     feed(mut s, "db web")
     let _ = sent(mut s)
     let _ = press(mut s, 'y')
-    assert sent(mut s) == "delete c1 shop api"
+    assert sent(mut s) == "delete c1 shop pods api"
 }
 
 test "each action is only offered where it applies" {
@@ -189,7 +193,7 @@ test "each action is only offered where it applies" {
     let _ = press(mut s, '2')
     feed(mut s, "api")
     let _ = sent(mut s)
-    let _ = press(mut s, 'd')
+    let _ = press(mut s, 'v')
     assert s.mode == Mode.List
     assert sent(mut s) == ""
 }
@@ -332,12 +336,12 @@ test "y shows the manifest of anything, including a namespace" {
     assert sent(mut s) == "yaml namespaces shop"
 }
 
-test "a namespace or a context can never be deleted, restarted or scaled" {
+test "a namespace can never be restarted or scaled, and a context not even deleted" {
     let s = opened("api")?
     let _ = press(mut s, 'n')
     feed(mut s, "shop")
     let _ = sent(mut s)
-    type_text(mut s, "drsy")
+    type_text(mut s, "rsy")
     assert sent(mut s) == "yaml namespaces shop"
     let _ = press(mut s, terminal.KEY_ESCAPE)
     let _ = press(mut s, 'c')
@@ -447,7 +451,7 @@ test "a workload's pods can be deleted and viewed like any pod" {
     let _ = press(mut s, 's')
     assert s.mode == Mode.List && sent(mut s) == "containers c1 shop api-1"
     let _ = press(mut s, 'd')
-    assert sent(mut s) == "owner c1 shop api-1"
+    assert sent(mut s) == "standing c1 shop pods api-1"
 }
 
 test "enter never shows YAML, and says how to" {

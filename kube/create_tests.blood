@@ -1,0 +1,83 @@
+namespace flow
+
+priv fn web_recipe(port: Option<id.Port>) -> Recipe fails { std.Malformed } {
+    .Deployment { name: object("web")?, image: id.ImageRef.parse("nginx:1.27")?, replicas: 2, port }
+}
+
+test "each recipe is one kubectl command" {
+    let here = shop()?
+    let start = "--context c1 --request-timeout=15s -n shop"
+    let port = id.Port.parse("80")?
+    assert joined(make_args(here, web_recipe(.Some(port))?)) == "$start create deployment web --image=nginx:1.27 --replicas=2 --port=80 -o name"
+    assert joined(make_args(here, web_recipe(.None)?)) == "$start create deployment web --image=nginx:1.27 --replicas=2 -o name"
+    assert joined(make_args(here, .Namespace { ns: id.Namespace.parse("team-a")? })) == "$start create namespace team-a -o name"
+    assert joined(make_args(here, .ConfigMap { name: object("conf")? })) == "$start create configmap conf -o name"
+    let service: Recipe = .Service { name: object("front")?, of: object("web")?, port, to: id.Port.parse("8080")? }
+    assert joined(make_args(here, service)) == "$start expose deployments/web --name=front --port=80 --target-port=8080 -o name"
+    assert joined(draft_args(here, service)) == "$start expose deployments/web --name=front --port=80 --target-port=8080 --dry-run=client -o yaml"
+}
+
+test "a manifest is only ever created, never applied over what is there" {
+    assert joined(create_args(shop()?)) == "--context c1 --request-timeout=15s -n shop create -f - -o name"
+    assert joined(try_create_args(shop()?)) == "--context c1 --request-timeout=15s -n shop create -f - --dry-run=server -o name"
+}
+
+test "reads what was made" {
+    let made = parse_made("deployment.apps/web\nservice/web\n\nnonsense\n")
+    assert made.len() == 2 && made[0].kind == "deployment.apps" && made[0].name == object("web")?
+    assert made[0].workload() is .Some(.Deployment) && made[1].workload() is .None
+    assert parse_made("statefulset.apps/db\n")[0].workload() is .Some(.StatefulSet)
+}
+
+test "a draft leaves out what kubectl only prints for itself" {
+    let text = "metadata:\n  creationTimestamp: null\n  name: web\nspec:\n  strategy: {}\n  template:\n    metadata:\n      creationTimestamp: null\nstatus: {}\n"
+    assert tidy_draft(text) == "metadata:\n  name: web\nspec:\n  template:\n    metadata:\n"
+}
+
+test "a skeleton knows its type, if the cluster named it" {
+    let types = parse_types(WIDE_TYPES)
+    let service = Option<ClusterType>.None
+    for each in types {
+        if each.name.as_str() == "services" { service = .Some(each.clone()) }
+    }
+    assert skeleton(service).starts_with("apiVersion: v1\nkind: Service\nmetadata:\n  name: ")
+    assert skeleton(.None).starts_with("apiVersion: \nkind: \nmetadata:\n  name: ")
+}
+
+priv fn creation_told(msg: Msg) -> str {
+    match msg {
+        .Drafted { attempt, text } => "draft $attempt ${text.lines().len()}",
+        .DraftFailed { attempt, error } => "no draft $attempt: $error",
+        .Created { attempt, place: _, made } => "created $attempt ${made_words(made)}",
+        .CreateFailed { attempt, error } => "failed $attempt: $error",
+        .CreateTried { attempt, outcome } => match outcome {
+            .Accepted { made } => "accepted $attempt ${made_words(made)}",
+            .Untried => "untried $attempt",
+            .Refused { error } => "refused $attempt: $error",
+        },
+        _ => "other",
+    }
+}
+
+test "makes, drafts and tries on the cluster" {
+    provide { std.sys.Host } {
+        let here = demo("shop")?
+        assert creation_told(perform(fake(), .Make { attempt: 1, place: here.clone(), recipe: web_recipe(.None)? })) == "created 1 deployment.apps/web"
+        let taken: Recipe = .Deployment { name: object("api")?, image: id.ImageRef.parse("nginx")?, replicas: 1, port: .None }
+        let refused = creation_told(perform(fake(), .Make { attempt: 2, place: here.clone(), recipe: taken }))
+        assert refused.starts_with("failed 2: ") && refused.contains("already exists")
+        assert creation_told(perform(fake(), .Draft { attempt: 3, place: here.clone(), recipe: web_recipe(.None)? })).starts_with("draft 3 ")
+        let text = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: conf\n"
+        assert creation_told(perform(fake(), .TryCreate { attempt: 4, place: here.clone(), text: text.clone() })) == "accepted 4 configmap/conf"
+        assert creation_told(perform(fake(), .CreateFrom { attempt: 5, place: here.clone(), text })) == "created 5 configmap/conf"
+        assert creation_told(perform(fake(), .TryCreate { attempt: 6, place: here.clone(), text: "kindd: x\n" })).starts_with("refused 6: ")
+        assert creation_told(perform(fake(), .TryCreate { attempt: 7, place: here, text: "kind: Untriable\n" })) == "untried 7"
+    }
+}
+
+test "a refusal of several objects says that some may be there" {
+    provide { std.sys.Host } {
+        let failed = creation_told(perform(fake(), .CreateFrom { attempt: 1, place: demo("shop")?, text: "kind: A\n---\nkindd: B\n" }))
+        assert failed.contains("may have been created")
+    }
+}

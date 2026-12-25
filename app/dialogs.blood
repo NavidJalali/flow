@@ -10,6 +10,18 @@ priv fn confirm(mut s: State, move request: Request, warning: str, ready: bool) 
     s.mode = .Confirm
 }
 
+/// Nothing can be confirmed until it is known what deleting it means.
+priv fn ask_delete(mut s: State, move target: Target, move name: id.ObjectName) {
+    if !s.can_delete() {
+        s.notice = .Hint { text: "The cluster has no way to delete ${target.resource.kubectl()}." }
+        return
+    }
+    let delete: Request = .Delete { target: target.clone(), name: name.clone() }
+    s.delete_scope = target.resource.scope()
+    confirm(mut s, move delete, "Checking what deleting this means...", false)
+    s.outbox.push(.Standing { target: move target, name: move name })
+}
+
 priv fn show_yaml(mut s: State, move target: Target, move name: id.ObjectName) {
     s.mode = .Yaml
     s.yaml_name = .Some(name.clone())

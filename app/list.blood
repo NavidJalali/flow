@@ -329,6 +329,8 @@ priv fn on_list_key(mut s: State, code: u32) -> bool {
         open_palette(mut s)
     } else if code == 'P' {
         open_forwards(mut s)
+    } else if code == 'a' {
+        ask_creation(mut s)
     } else if code == 'u' {
         undo_rollout(mut s)
     } else if page_for(s, code) is .Some(page) {
@@ -404,15 +406,15 @@ priv fn on_object_key(mut s: State, place: Place, name: id.ObjectName, code: u32
         s.mode = .Vitals
     } else if code == 'p' {
         if target.resource.forwardable() is .Some(kind) { open_forward(mut s, place, kind, name) }
-    } else if code == 'd' && target.resource.is_pods() {
-        let delete: Request = .DeletePod { place: place.clone(), name: name.clone() }
-        confirm(mut s, move delete, "Checking who owns this pod...", false)
-        s.outbox.push(.Owner { place: place.clone(), name: name.clone() })
+    } else if code == 'd' {
+        ask_delete(mut s, move target, name.clone())
     } else if target.resource.workload() is .Some(workload) {
         if code == 'h' {
             show_history(mut s, place, workload, name)
         } else if code == 'i' {
             open_image(mut s, place, workload, name)
+        } else if code == 'x' && workload == Workload.Deployment {
+            open_creation(mut s, .Service, name.as_str())
         } else if code == 'r' {
             let restart: Request = .Restart { place: place.clone(), workload, name: name.clone() }
             confirm(mut s, move restart, "Its pods will be replaced.", true)

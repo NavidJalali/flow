@@ -103,6 +103,10 @@ pub fn editor_closed(mut s: State, result: EditorResult) {
         .None => "",
     }
     s.editor = .None
+    if hear_written(mut s, result) {
+        watch(mut s)
+        return
+    }
     watch(mut s)
     let edit = match s.edit {
         .Some(open) => open.clone(),

@@ -58,13 +58,13 @@ test "offers restart and scale on workloads" {
     render(mut s, mut app)
     assert app.contains("Restart")
     assert app.contains("Scale")
-    assert !app.contains("Delete")
+    assert app.contains("Delete")
 }
 
 test "a confirmation names the action, object, namespace and context" {
     let s = showing('1', PODS)?
     let _ = on_key(mut s, 'd', 0)
-    apply(mut s, .Owner { place: place()?, name: id.ObjectName.parse("api-1")?, owner: .Nobody })
+    apply(mut s, .Standing { target: Target { place: place()?, resource: .Pods }, name: id.ObjectName.parse("api-1")?, standing: Standing { owner: .Nobody, keeper: .None, scope: .InNamespace } })
     let app = screen_app()
     render(mut s, mut app)
     assert app.contains("Delete pod api-1")
