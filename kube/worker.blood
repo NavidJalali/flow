@@ -145,7 +145,7 @@ priv fn roll_out(kubectl: Kubectl, move args: Vec<str>, move place: Place, workl
         let printed = capture(kubectl, move args)?
         // kubectl calls it a success to find nothing to change.
         if printed.contains("skipped rollback") { return .Done { note: "${name.as_str()} is at that version already" } }
-        Msg.RolloutBegan { place: place.clone(), workload, name: name.clone(), before, note: note.clone() }
+        Msg.RolloutBegan { place, workload, name: name.clone(), before, note: note.clone() }
     } catch {
         KubectlError { message } => .ChangeFailed { error: message },
     }

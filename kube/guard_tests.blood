@@ -7,13 +7,14 @@ test "what is guarded ends when flow is gone, every time" {
     provide { std.sys.Host } {
         for _ in 0..8 {
             let children = Vec.new_linear<std.sys.IoChild>()
-            try {
+            let spawned = try {
                 for _ in 0..10 {
                     children.push_linear(spawn_guarded(Kubectl { program: "sleep" }, owned(["47.1103"]), .Capture)?)
                 }
-            } catch { std.sys.IoError { .. } => {} }
+                true
+            } catch { std.sys.IoError { .. } => false }
             // Each has its guard, and the guard's watcher.
-            let started = children.len() == 10 && settles_at("sleep 47.1103", 30)
+            let started = spawned && settles_at("sleep 47.1103", 30)
             // All that is left of a flow that was killed.
             for i in 0..children.len() {
                 children[i].close_stdin()

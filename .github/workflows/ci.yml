@@ -19,7 +19,7 @@ concurrency:
 
 env:
   # Blood is pre-alpha: move this on purpose, then run `blood pkg update`.
-  BLOOD_VERSION: "0.0.21"
+  BLOOD_VERSION: "0.0.23"
 
 jobs:
   build:

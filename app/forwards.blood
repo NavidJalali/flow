@@ -67,7 +67,7 @@ priv fn open_forward(mut s: State, place: Place, kind: Forwardable, name: id.Obj
 /// Until it is typed, the local port goes by the remote one.
 priv fn follow_remote(mut form: ForwardForm) {
     if form.local.typed { return }
-    form.local.text = try { id.Port.parse(form.remote.text)?.usual_local().as_str() } catch { std.Malformed { .. } => "" }
+    form.local.text = (try id.Port.parse(form.remote.text)).ok().map { move port => port.usual_local().as_str() } ?? ""
 }
 
 priv fn pick_port(mut form: ForwardForm, at: u64) {

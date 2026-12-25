@@ -8,7 +8,7 @@ test "a shell asks for bash, then sh, in one container" {
     let shell = Shell { place: shop_a()?, name: id.ObjectName.parse("api-7d9f-2xkqp")?, container: id.ContainerName.parse("app")? }
     let args = shell_args(shell)
     assert args[args.len() - 1] == SHELL_SCRIPT
-    let _ = args.pop() catch { std.NotFound => "" }
+    let _ = args.try_pop()
     assert std.text.join(args, " ") == "--context demo-a -n shop exec -it api-7d9f-2xkqp --container=app -- sh -c"
 }
 

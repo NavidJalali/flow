@@ -112,7 +112,7 @@ priv fn run() -> u8 needs {
     // everything in the terminal, and is meant for the shell alone. Opened before
     // the threads start, since on Linux they take it over from this one.
     let signals = std.sys.Signals.open([.Int, .Quit])?
-    defer { std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => {} } }
+    defer { let _ = try std.sys.Signals.close(move signals) }
     let program = std.sys.Env.var("FLOW_KUBECTL") ?? "kubectl"
     let kubectl = Kubectl { program: program.clone() }
     let list_kubectl = Kubectl { program: program.clone() }

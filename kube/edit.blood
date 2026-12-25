@@ -145,7 +145,10 @@ priv fn feed_kubectl(kubectl: Kubectl, args: Vec<str>, text: str) -> str needs {
     }
     let started = std.time.Timer.start()
     // If it ended without reading, what it says about that matters more.
-    child.write_all(std.bytes.of_str(text)) catch { std.sys.IoError { .. } => {} }
+    let was_fed = try {
+        child.write_all(std.bytes.of_str(text))?
+        true
+    } catch { std.sys.IoError { .. } => false }
     child.close_stdin()
     let printed = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.new()
@@ -163,7 +166,8 @@ priv fn feed_kubectl(kubectl: Kubectl, args: Vec<str>, text: str) -> str needs {
     }
     if output.status is .Code(0) { return std.text.from_utf8_lossy(printed.view_of()) }
     let said = output.stderr.trim()
-    fail KubectlError { message: if said.is_empty() { "${kubectl.program} failed" } else { said } }
+    if !said.is_empty() { fail KubectlError { message: said } }
+    fail KubectlError { message: if was_fed { "${kubectl.program} failed" } else { "${kubectl.program} ended before it read the manifest" } }
 }
 
 priv fn try_draft(kubectl: Kubectl, target: Target, name: id.ObjectName, base: str, text: str) -> EditOutcome needs { std.sys.Process, std.sys.Clock } fails { KubectlError } {

@@ -131,7 +131,7 @@ pub fn keep_forwards(
             .Ok(.Stop { forward }) => {
                 for i in 0..running.len() {
                     if running[i].forward == forward {
-                        try { end(running.remove(i)?) } catch { std.NotFound => {} }
+                        if running.try_remove(i) is .Some(stopped) { end(move stopped) }
                         break
                     }
                 }
@@ -148,7 +148,7 @@ pub fn keep_forwards(
             let exit = running[i].child.wait_within(EXIT_NS) catch { std.sys.IoError { .. } => .None }
             let reason = if exit is .Some(.Code(NOT_FOUND)) { "${kubectl.program}: not found" } else { forward_reason(running[i].last_words, running[i].route) }
             told.push(.ForwardEnded { forward: running[i].forward, reason })
-            try { end(running.remove(i)?) } catch { std.NotFound => {} }
+            if running.try_remove(i) is .Some(stopped) { end(move stopped) }
         }
         tell(results, waker, mut told)
     }

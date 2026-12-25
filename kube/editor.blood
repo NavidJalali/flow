@@ -40,7 +40,7 @@ priv fn edit_with(script: str, job: EditorJob, temporary: str) -> EditorResult n
     let folder = std.path.join(temporary, "flow-edit-${std.time.wall_ns()}")
     try {
         std.sys.Fs.create_dir_mode(folder, PRIVATE_FOLDER)?
-        defer { std.sys.Fs.remove_tree(folder) catch { std.sys.IoError { .. } => {} } }
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
         edit_in(folder, job, script)?
     } catch {
         std.sys.IoError { .. } => .Failed { error: "The manifest could not be written to $temporary, or read back." },

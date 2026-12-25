@@ -104,7 +104,7 @@ priv fn flatten(value: std.json.Value, path: str, skip: str, mut out: Vec<Settin
             if keys[i] == skip || keys[i] == r"$patch" || keys[i] == "pod-template-hash" { continue }
             // `app › env › LEVEL` says enough without a `value` after it.
             let short = skip == "name" && keys[i] == "value"
-            flatten(values[i], if short { path.clone() } else { under(path, keys[i]) }, "", mut out)
+            if short { flatten(values[i], path, "", mut out) } else { flatten(values[i], under(path, keys[i]), "", mut out) }
         }
         return
     }
