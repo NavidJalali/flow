@@ -1,0 +1,51 @@
+/// Draws text in which something was searched for.
+namespace flow
+
+/// Draws the part of `line` from `from` to `to`, with what was found standing
+/// out, most of all in the line of the current hit. The first `key` bytes of the
+/// line are its key.
+priv fn draw_found(line: str, from: u64, to: u64, key: u64, word: str, current: bool, ink: tui.InkPen, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.rich(height: .fixed(1)) { v =>
+        if from >= to { v.span(" ", tui.Style {}) }
+        let at = from
+        // A hit can have begun on the row above.
+        let hit = find_word(line, word, std.u64.saturating_sub(from, std.u64.saturating_sub(word.len(), 1)))
+        while at < to {
+            let start = hit ?? to
+            let inside = start <= at
+            let end = std.num.min(if inside { start + word.len() } else { start }, to)
+            if at < key && key < end { end = key }
+            let base = if at < key { th.accent } else { ink }
+            v.span(line[at..end].clone(), tui.Style {
+                foreground: if inside { th.accent.foreground } else { base.foreground },
+                background: if inside && current { th.selected } else { tui.Color {} },
+                bold: inside,
+                underline: inside,
+            })
+            at = end
+            if inside && at >= start + word.len() { hit = find_word(line, word, at) }
+        }
+    }
+}
+
+/// Where to start a line that is cut at the edge, so that a hit in it is seen.
+priv fn start_for_hit(line: str, word: str, width: u64) -> u64 {
+    match find_word(line, word, 0) {
+        .Some(at) => {
+            let head = line[0..at + word.len()].clone()
+            if text_width(head) <= width { 0 } else { line.floor_char_boundary(std.u64.saturating_sub(at, width / 3)) }
+        }
+        .None => 0,
+    }
+}
+
+priv fn draw_find_status(s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let typing = s.mode == Mode.Find
+    let missing = s.finder.hits.is_empty() && !s.finder.text.is_empty()
+    v.row(height: .fixed(1), gap: 2) { v =>
+        v.text("/${s.finder.text}${if typing { "█" } else { "" }}", pen(th.accent))
+        v.text(s.finder.count(), pen(if missing { th.warn } else { th.quiet }))
+    }
+}

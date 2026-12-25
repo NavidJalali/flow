@@ -139,8 +139,20 @@ priv fn change(kubectl: Kubectl, move args: Vec<str>, done: str) -> Msg needs { 
     }
 }
 
+/// Makes a change whose pods follow later.
+priv fn roll_out(kubectl: Kubectl, move args: Vec<str>, move place: Place, workload: Workload, move name: id.ObjectName, before: Option<id.Revision>, note: str) -> Msg needs { std.sys.Process } {
+    try {
+        let printed = capture(kubectl, move args)?
+        // kubectl calls it a success to find nothing to change.
+        if printed.contains("skipped rollback") { return .Done { note: "${name.as_str()} is at that version already" } }
+        Msg.RolloutBegan { place: place.clone(), workload, name: name.clone(), before, note: note.clone() }
+    } catch {
+        KubectlError { message } => .ChangeFailed { error: message },
+    }
+}
+
 /// Carries out one request.
-pub fn perform(kubectl: Kubectl, move req: Request) -> Msg needs { std.sys.Process } {
+pub fn perform(kubectl: Kubectl, move req: Request) -> Msg needs { std.sys.Process, std.sys.Clock } {
     match move req {
         .Open { context } => open(kubectl, context),
         .Yaml { target, name } => manifest(kubectl, move target, move name),
@@ -150,14 +162,23 @@ pub fn perform(kubectl: Kubectl, move req: Request) -> Msg needs { std.sys.Proce
         .Ports { place, kind, name } => declared_ports(kubectl, move place, kind, move name),
         .DeletePod { place, name } => change(kubectl, delete_pod_args(place, name), "Deleted ${name.as_str()}"),
         .Restart { place, workload, name } =>
-            change(kubectl, restart_args(place, workload, name), "Restarting ${name.as_str()}"),
+            roll_out(kubectl, restart_args(place, workload, name), place.clone(), workload, name.clone(), .None, "Restarting ${name.as_str()}"),
         .Scale { place, workload, name, replicas } =>
-            change(kubectl, scale_args(place, workload, name, replicas), "Scaling ${name.as_str()} to $replicas"),
+            roll_out(kubectl, scale_args(place, workload, name, replicas), place.clone(), workload, name.clone(), .None, "Scaling ${name.as_str()} to $replicas"),
+        .Past { place, workload, name } => history(kubectl, move place, workload, move name),
+        .TryImage { place, workload, name, container, image } => try_image(kubectl, move place, workload, move name, move container, move image),
+        .SetImage { place, workload, name, container, image, from } =>
+            roll_out(kubectl, image_args(place, workload, name, container, image), place.clone(), workload, name.clone(), from, "Changing ${container.as_str()} of ${name.as_str()} to ${image.version()}"),
+        .ReadForEdit { target, name } => manifest_to_edit(kubectl, target, name),
+        .TryEdit { target, name, attempt, base, text } => try_edit(kubectl, target, name, attempt, base, text),
+        .SaveEdit { target, name, text, before } => save_edit(kubectl, target, name, text, before),
+        .RollBack { place, workload, name, from, to } =>
+            roll_out(kubectl, roll_back_args(place, workload, name, to), place.clone(), workload, name.clone(), from, "Rolling ${name.as_str()} back to ${to.as_str()}"),
     }
 }
 
 priv fn changes_cluster(request: Request) -> bool {
-    request is .DeletePod { .. } || request is .Restart { .. } || request is .Scale { .. }
+    request is .DeletePod { .. } || request is .Restart { .. } || request is .Scale { .. } || request is .RollBack { .. } || request is .SetImage { .. } || request is .SaveEdit { .. }
 }
 
 priv fn deliver(results: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg) needs { terminal.TermWakeSys } {
@@ -173,7 +194,7 @@ pub fn work(
     requests: std.sync.Channel<Request>,
     results: std.sync.Channel<Msg>,
     waker: terminal.Waker,
-) needs { std.sys.Process, terminal.TermWakeSys } {
+) needs { std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
     loop {
         let request = try { requests.recv()? } catch { std.sync.ChannelClosed { .. } => break }
         if requests.is_closed() && !changes_cluster(request) { continue }

@@ -1,0 +1,180 @@
+namespace flow
+
+priv const MANIFEST: str = "kind: Deployment\nmetadata:\n  name: api\n  resourceVersion: \"1\"\nspec:\n  replicas: 3\n"
+
+priv fn stage_of(s: State) -> str {
+    match s.edit {
+        .Some(edit) => match edit.stage {
+            .Reading => "reading",
+            .InEditor => "in editor",
+            .Trying => "trying",
+            .Ready => "ready",
+            .Refused { .. } => "refused",
+            .Overtaken { .. } => "overtaken",
+            .Saving => "saving",
+        },
+        .None => "none",
+    }
+}
+
+priv fn manifest_arrives(mut s: State, name: str) fails { std.Malformed } {
+    let target = Target { place: place_of("c1", "shop")?, resource: .Deployments }
+    apply(mut s, .Editable { target, name: object(name)?, text: MANIFEST })
+}
+
+/// `api` in the editor, which has just been opened.
+priv fn editing() -> State fails { std.Malformed } {
+    let s = on_workloads('2', "api db")?
+    let _ = press(mut s, 'e')
+    manifest_arrives(mut s, "api")?
+    let _ = sent(mut s)
+    s
+}
+
+priv fn accepted(mut s: State, attempt: u64, changes: Vec<Change>) {
+    let text = MANIFEST.replace("3", "5")
+    apply(mut s, .EditTried { attempt, outcome: .Accepted { draft: Draft { base: MANIFEST, text, changes: changes.clone(), keeper: .None, before: .None } } })
+}
+
+priv fn replicas() -> Vec<Change> {
+    let changes: Vec<Change> = []
+    changes.push(Change { path: "spec › replicas", before: .Some("3"), after: .Some("5") })
+    changes
+}
+
+/// An edit of the replicas that the cluster accepts.
+priv fn reviewing() -> State fails { std.Malformed } {
+    let s = editing()?
+    editor_closed(mut s, .Written { text: MANIFEST.replace("3", "5") })
+    let _ = sent(mut s)
+    accepted(mut s, 1, replicas())
+    s
+}
+
+test "e reads the manifest and leaves the screen to the editor" {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, 'e')
+    assert sent(mut s) == "read deployments api" && after_change(s, false) is .Redraw
+    manifest_arrives(mut s, "api")?
+    assert after_change(s, false) is .Quit && sent(mut s) == "pause"
+    if s.editor is .Some(job) { assert job.title == "api" && job.text == MANIFEST } else { assert false }
+}
+
+test "any key takes back an editor that has not opened" {
+    let s = on_workloads('2', "api db")?
+    let _ = press(mut s, 'e')
+    let _ = press(mut s, 'j')
+    manifest_arrives(mut s, "api")?
+    assert s.editor is .None && stage_of(s) == "none"
+    let _ = press(mut s, 'e')
+    manifest_arrives(mut s, "api")?
+    assert s.editor is .None && stage_of(s) == "reading"
+}
+
+test "nothing is tried when nothing was written" {
+    for result in [EditorResult.Written { text: MANIFEST }, .Written { text: " \n" }, .GaveUp, .Failed { error: "no" }] {
+        let s = editing()?
+        editor_closed(mut s, result)
+        assert stage_of(s) == "none" && s.mode == Mode.List && !(s.notice is .Quiet)
+        assert sent(mut s) == "rows c1 shop deployments"
+    }
+}
+
+test "an edit is tried, shown, and saved only with y" {
+    let s = editing()?
+    editor_closed(mut s, .Written { text: MANIFEST.replace("3", "5") })
+    assert s.mode == Mode.Edit && sent(mut s) == "try edit 1 deployments api; rows c1 shop deployments"
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == ""
+    accepted(mut s, 1, replicas())
+    let app = drawn(mut s, 100, 16)
+    assert app.contains("api › Edit") && app.contains("Saving changes 1 setting")
+    assert app.contains("- spec › replicas: 3") && app.contains("+ spec › replicas: 5") && app.contains("y save")
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "save deployments api" && stage_of(s) == "saving" && s.unfinished == 1
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == ""
+    apply(mut s, .RolloutBegan { place: place_of("c1", "shop")?, workload: .Deployment, name: object("api")?, before: .None, note: "Saved api" })
+    assert s.mode == Mode.List && stage_of(s) == "none" && s.unfinished == 0 && s.rollout is .Some(_)
+}
+
+test "an edit without effect cannot be saved" {
+    let s = editing()?
+    editor_closed(mut s, .Written { text: "$MANIFEST#\n" })
+    let _ = sent(mut s)
+    accepted(mut s, 1, [])
+    assert drawn(mut s, 100, 16).contains("This changes nothing")
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == ""
+}
+
+test "a refused edit goes back to the editor as it was written" {
+    let s = editing()?
+    editor_closed(mut s, .Written { text: "broken" })
+    apply(mut s, .EditTried { attempt: 1, outcome: .Refused { error: "line one\nunknown field \"spec.x\"" } })
+    let app = drawn(mut s, 100, 16)
+    assert app.contains("line one") && app.contains("unknown field") && !app.contains("y save")
+    let _ = press(mut s, 'e')
+    if s.editor is .Some(job) { assert job.text == "broken" } else { assert false }
+    // Leaving the editor as it was does not lose the edit.
+    editor_closed(mut s, .GaveUp)
+    assert stage_of(s) == "trying" && s.mode == Mode.Edit
+}
+
+test "an answer about an earlier text does not count" {
+    let s = reviewing()?
+    let _ = press(mut s, 'e')
+    editor_closed(mut s, .Written { text: MANIFEST.replace("3", "7") })
+    accepted(mut s, 1, replicas())
+    assert stage_of(s) == "trying"
+    accepted(mut s, 2, replicas())
+    assert stage_of(s) == "ready"
+}
+
+test "a conflict while saving is tried on the newer version, not lost" {
+    let s = reviewing()?
+    let _ = press(mut s, 'y')
+    let _ = sent(mut s)
+    apply(mut s, .ChangeFailed { error: "Operation cannot be fulfilled: the object has been modified; please apply" })
+    assert stage_of(s) == "trying" && sent(mut s) == "try edit 2 deployments api" && s.unfinished == 0
+    apply(mut s, .EditTried { attempt: 2, outcome: .Overtaken { fresh: "new: 1\n" } })
+    assert drawn(mut s, 100, 16).contains("Someone else changed it")
+    let _ = press(mut s, 'e')
+    if s.editor is .Some(job) { assert job.text.contains("#   replicas: 5") && job.text.ends_with("new: 1\n") } else { assert false }
+}
+
+test "another failure while saving stays on screen with the edit" {
+    let s = reviewing()?
+    let _ = press(mut s, 'y')
+    apply(mut s, .ChangeFailed { error: "demo outage" })
+    assert stage_of(s) == "refused" && drawn(mut s, 100, 16).contains("demo outage")
+}
+
+test "an edit is only thrown away when asked twice" {
+    let s = reviewing()?
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert stage_of(s) == "ready" && drawn(mut s, 100, 16).contains("esc again")
+    let _ = press(mut s, 'j')
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert stage_of(s) == "ready"
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert stage_of(s) == "none" && s.mode == Mode.List && sent(mut s) == ""
+}
+
+test "a long text shows only the lines that differ" {
+    let rows: Vec<ChangeRow> = []
+    add_change(mut rows, Change { path: "data › app.conf", before: .Some("a\nb\nc\n"), after: .Some("a\nB\nc\n") }, 60)
+    assert rows.len() == 2 && rows[0].text == "- data › app.conf:2: b" && rows[1].text == "+ data › app.conf:2: B"
+}
+
+test "an edit passes no control sequences on, and fits any size" {
+    let s = reviewing()?
+    let changes = replicas()
+    changes[0].after = .Some("\u{1b}]0;pwned\u{7}\n日本語 🎉")
+    let _ = press(mut s, 'e')
+    editor_closed(mut s, .Written { text: "x" })
+    accepted(mut s, 2, changes)
+    for size in [(140u16, 30u16), (24u16, 8u16), (10u16, 3u16), (1u16, 1u16)] {
+        assert !drawn(mut s, size.0, size.1).ansi_str().contains("\u{1b}]0;pwned")
+    }
+}

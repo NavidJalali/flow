@@ -1,0 +1,65 @@
+/// Draws what an edit would change.
+namespace flow
+
+/// Rows around the changes: header, title, space, status and hints.
+const EDIT_CHROME_ROWS: u64 = 5
+
+priv fn edit_rows(edit: Edit, width: u64) -> Vec<ChangeRow> {
+    let rows: Vec<ChangeRow> = []
+    if edit.stage is .Refused { error } {
+        for line in error.lines() {
+            for piece in pieces_of(clean(line.replace("\t", "    ")), std.num.max(width, 1)) {
+                rows.push(ChangeRow { text: piece.clone(), added: false })
+            }
+        }
+        return rows
+    }
+    for change in edit.changes {
+        add_change(mut rows, change, width)
+    }
+    rows
+}
+
+/// Wraps the changes if they or the width changed, and keeps the scroll in range.
+pub fn Edit.settle(mut edit: Edit, width: u64, height: u64) {
+    if edit.width != width {
+        edit.rows = edit_rows(edit, width)
+        edit.width = width
+    }
+    edit.top = std.num.min(edit.top, std.u64.saturating_sub(edit.rows.len(), height))
+}
+
+priv fn edit_title(edit: Edit) -> str {
+    let count = edit.changes.len()
+    match edit.stage {
+        .Ready => if count == 0 { "This changes nothing" } else { "Saving changes $count ${if count == 1 { "setting" } else { "settings" }}" },
+        .Refused { .. } => "✖ The cluster would not take this",
+        .Overtaken { .. } => "▲ Someone else changed it meanwhile",
+        .Saving => "Saving...",
+        _ => "Asking the cluster what this would change...",
+    }
+}
+
+priv fn draw_edit(edit: Edit, width: u64, height: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let keeper = match edit.keeper {
+        .Some(tool) => "$tool manages this, and may put its version back",
+        .None => "",
+    }
+    let bad = edit.stage is .Refused { .. } || edit.stage is .Overtaken { .. }
+    v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { v =>
+        v.text(edit_title(edit), strong(if bad { th.danger } else { th.title }))
+        v.spacer(.Fill, .fixed(1))
+        v.text(ui.tokens.fit(keeper, std.u64.saturating_sub(width, 40), .Right), pen(th.warn))
+    }
+    v.text(" ")
+    v.col(width: .Fill, height: .Fill, padding: .x(1)) { v =>
+        if edit.stage is .Overtaken { .. } {
+            v.text("Press e to edit the new version. What you wrote is kept at its top.", pen(th.text))
+        }
+        for i in edit.top..edit.rows.len() {
+            if i - edit.top >= height { break }
+            v.text(edit.rows[i].text, pen(if edit.rows[i].added { th.ok } else { th.danger }))
+        }
+    }
+}

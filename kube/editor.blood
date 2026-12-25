@@ -1,0 +1,49 @@
+/// The user's own editor, in their own terminal.
+namespace flow
+
+pub struct EditorJob {
+    /// Tells the editor what language it is, and the user what they edit.
+    title: str
+    text: str
+}
+
+pub enum EditorResult {
+    Written { text: str }
+    /// It said that it failed, which is also how to give up in many of them.
+    GaveUp
+    Failed { error: str }
+}
+
+/// `$EDITOR` may have arguments, so the shell reads it, as git has it do. If the
+/// terminal is closed meanwhile, flow is gone and the shell cleans up instead.
+const EDITOR_SCRIPT: str = r#"trap 'rm -rf "$(dirname "$1")"; exit 1' HUP TERM
+eval "${KUBE_EDITOR:-${VISUAL:-${EDITOR:-vi}}} \"\$1\"""#
+
+/// Only the user may look into it: manifests can hold secrets.
+const PRIVATE_FOLDER: u32 = 448
+
+priv fn edit_in(folder: str, job: EditorJob, script: str) -> EditorResult needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let file = std.path.join(folder, "${job.title}.yaml")
+    std.sys.write_text(file, job.text)?
+    if run_in_terminal(owned(["sh", "-c", script.clone(), "flow-editor", file.clone()]))? is .Code(0) {
+        return .Written { text: std.sys.Fs.read_text(file)? }
+    }
+    .GaveUp
+}
+
+/// Gives the editor the terminal until it ends. Nothing stays on disk.
+pub fn open_editor(job: EditorJob, temporary: str) -> EditorResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    edit_with(EDITOR_SCRIPT, job, temporary)
+}
+
+priv fn edit_with(script: str, job: EditorJob, temporary: str) -> EditorResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let folder = std.path.join(temporary, "flow-edit-${std.time.wall_ns()}")
+    try {
+        std.sys.Fs.create_dir_mode(folder, PRIVATE_FOLDER)?
+        defer { std.sys.Fs.remove_tree(folder) catch { std.sys.IoError { .. } => {} } }
+        edit_in(folder, job, script)?
+    } catch {
+        std.sys.IoError { .. } => .Failed { error: "The manifest could not be written to $temporary, or read back." },
+        std.Malformed { .. } => .Failed { error: "What the editor wrote is not text." },
+    }
+}

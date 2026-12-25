@@ -25,13 +25,21 @@ priv fn summary(msg: Msg) -> str {
         },
         .Owner { place, name, owner } => owner_note(owner),
         .Done { note } => "done: $note",
+        .RolloutBegan { note, .. } => "began: $note",
+        .Past { name, past, .. } => "past ${name.as_str()} ${past.versions.len()}",
+        .Tried { trial, .. } => match trial {
+            .Accepted => "accepted",
+            .Untried => "untried",
+            .Refused { error } => "refused: $error",
+        },
+        .PastFailed { name, error, .. } => "past-failed ${name.as_str()}: $error",
         .ChangeFailed { error } => "change-failed: $error",
         .Failed { error } => "failed: $error",
         _ => "other",
     }
 }
 
-priv fn answer(move req: Request) -> str needs { std.sys.Process } {
+priv fn answer(move req: Request) -> str needs { std.sys.Process, std.sys.Clock } {
     summary(perform(fake(), move req))
 }
 
@@ -63,8 +71,8 @@ test "deletes, restarts and scales with exactly the expected commands" {
         let pod = id.ObjectName.parse("api-1")?
         let api = id.ObjectName.parse("api")?
         assert answer(.DeletePod { place: demo("shop")?, name: pod }) == "done: Deleted api-1"
-        assert answer(.Restart { place: demo("shop")?, workload: .Deployment, name: api.clone() }) == "done: Restarting api"
-        assert answer(.Scale { place: demo("shop")?, workload: .Deployment, name: api, replicas: 5 }) == "done: Scaling api to 5"
+        assert answer(.Restart { place: demo("shop")?, workload: .Deployment, name: api.clone() }) == "began: Restarting api"
+        assert answer(.Scale { place: demo("shop")?, workload: .Deployment, name: api, replicas: 5 }) == "began: Scaling api to 5"
     }
 }
 

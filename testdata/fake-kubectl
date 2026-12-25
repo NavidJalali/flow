@@ -181,6 +181,40 @@ TEXT
     exit 1 ;;
 *"-o jsonpath={.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}")
     printf 'ReplicaSet/api-7d9f' ;;
+*"-n shop get deployments api -o yaml")
+    cat <<'TEXT'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  resourceVersion: "41"
+  uid: u-1
+spec:
+  replicas: 3
+  template:
+    spec:
+      containers:
+      - image: example/api:1.9.0
+        name: app
+status:
+  availableReplicas: 2
+TEXT
+    ;;
+# Answers with the object as it would be: what is read from the manifest are its
+# name, the number of replicas and the first image.
+*"-n shop replace -f - --dry-run=server -o json"|*"-n shop replace -f - -o name")
+    input=$(cat)
+    of() { printf '%s\n' "$input" | sed -n "s/^ *$1: *//p" | head -1; }
+    case "$input" in
+    *'replicaz:'*) printf 'Error from server (BadRequest): error when replacing "STDIN":\nunknown field "spec.replicaz"\n' >&2; exit 1 ;;
+    *'resourceVersion: "41"'*) ;;
+    *) echo 'Error from server (Conflict): Operation cannot be fulfilled on deployments.apps "api": the object has been modified; please apply your changes to the latest version and try again' >&2; exit 1 ;;
+    esac
+    case "$*" in *"-o name") echo deployment.apps/api; exit 0 ;; esac
+    cat <<JSON
+{"kind":"Deployment","metadata":{"name":"$(of name)","uid":"u-1","resourceVersion":"41","annotations":{"deployment.kubernetes.io/revision":"14","argocd.argoproj.io/tracking-id":"shop:apps/Deployment:shop/api"}},"spec":{"replicas":$(of replicas),"selector":{"matchLabels":{"app":"api"}},"template":{"spec":{"initContainers":[{"name":"migrate","image":"example/migrate:1"}],"containers":[{"name":"app","image":"$(of '- image')"},{"name":"proxy","image":"example/proxy:3"}]}}}}
+JSON
+    ;;
 *" -o yaml")
     printf 'apiVersion: v1\nkind: Pod\nmetadata:\n  name: api-7d9f-2xkqp\n  namespace: shop\n' ;;
 *" port-forward --address=127.0.0.1 "*":9999")
@@ -206,6 +240,48 @@ TEXT
 *"get deployments api -o jsonpath={range .spec.template"*|*"get pods api-7d9f-"*" -o jsonpath={range .spec.containers[*].ports"*)
     printf '8080\tTCP\thttp\n9090\tTCP\tmetrics\n53\tUDP\tdns\n' ;;
 *" -o jsonpath={range .spec."*".ports[*]}"*) ;;
+*"-n shop get deployments api -o json")
+    cat <<'JSON'
+{"kind":"Deployment","metadata":{"name":"api","uid":"u-1","resourceVersion":"41","annotations":{"deployment.kubernetes.io/revision":"14","argocd.argoproj.io/tracking-id":"shop:apps/Deployment:shop/api"}},"spec":{"replicas":3,"selector":{"matchLabels":{"app":"api"}},"template":{"spec":{"initContainers":[{"name":"migrate","image":"example/migrate:1"}],"containers":[{"name":"app","image":"example/api:1.9.0"},{"name":"proxy","image":"example/proxy:3"}]}}}}
+JSON
+    ;;
+*"-n shop get statefulsets worker -o json")
+    cat <<'JSON'
+{"kind":"StatefulSet","metadata":{"name":"worker"},"spec":{"selector":{"matchLabels":{"app":"worker"}}}}
+JSON
+    ;;
+*"get replicasets --selector=app=api -o json")
+    cat <<'JSON'
+{"kind":"List","items":[{"kind":"ReplicaSet","metadata":{"name":"api-5c1b","creationTimestamp":"2026-12-01T08:00:00Z","annotations":{"deployment.kubernetes.io/revision":"11"},"ownerReferences":[{"kind":"Deployment","name":"api"}]},"spec":{"template":{"metadata":{"creationTimestamp":null,"labels":{"app":"api","pod-template-hash":"8.1"}},"spec":{"containers":[{"name":"app","image":"example/api:1.8.1","args":["serve","--port=8080"],"env":[{"name":"LOG_LEVEL","value":"info"},{"name":"TOKEN","valueFrom":{"secretKeyRef":{"name":"api","key":"token"}}}],"ports":[{"containerPort":8080,"name":"http"}],"volumeMounts":[{"mountPath":"/a","name":"data"},{"mountPath":"/b","name":"data"}]},{"name":"proxy","image":"example/proxy:3"}]}}}},{"kind":"ReplicaSet","metadata":{"name":"api-7d9f","creationTimestamp":"2026-12-24T09:00:00Z","annotations":{"deployment.kubernetes.io/revision":"14"},"ownerReferences":[{"kind":"Deployment","name":"api"}]},"spec":{"template":{"metadata":{"creationTimestamp":null,"labels":{"app":"api","pod-template-hash":"9.0"},"annotations":{"kubectl.kubernetes.io/restartedAt":"2026-12-24T09:00:00Z"}},"spec":{"containers":[{"name":"app","image":"example/api:1.9.0","args":["serve","--port=8080"],"env":[{"name":"NEW_CHECKOUT","value":"on"},{"name":"LOG_LEVEL","value":"debug"},{"name":"TOKEN","valueFrom":{"secretKeyRef":{"name":"api","key":"token"}}}],"ports":[{"containerPort":8080,"name":"http"}],"volumeMounts":[{"mountPath":"/a","name":"data"},{"mountPath":"/b","name":"data"}]},{"name":"proxy","image":"example/proxy:3"}]}}}},{"kind":"ReplicaSet","metadata":{"name":"api-6b2c","creationTimestamp":"2026-12-10T08:00:00Z","annotations":{"deployment.kubernetes.io/revision":"12"},"ownerReferences":[{"kind":"Deployment","name":"api"}]},"spec":{"template":{"metadata":{"creationTimestamp":null,"labels":{"app":"api","pod-template-hash":"8.2"}},"spec":{"containers":[{"name":"app","image":"example/api:1.8.2","args":["serve","--port=8080"],"env":[{"name":"LOG_LEVEL","value":"info"},{"name":"TOKEN","valueFrom":{"secretKeyRef":{"name":"api","key":"token"}}}],"ports":[{"containerPort":8080,"name":"http"}],"volumeMounts":[{"mountPath":"/a","name":"data"},{"mountPath":"/b","name":"data"}]},{"name":"proxy","image":"example/proxy:3"}]}}}},{"kind":"ReplicaSet","metadata":{"name":"api-6b2d","creationTimestamp":"2026-12-20T08:00:00Z","annotations":{"deployment.kubernetes.io/revision":"13"},"ownerReferences":[{"kind":"Deployment","name":"api"}]},"spec":{"template":{"metadata":{"creationTimestamp":null,"labels":{"app":"api","pod-template-hash":"8.2"},"annotations":{"kubectl.kubernetes.io/restartedAt":"2026-12-20T08:00:00Z"}},"spec":{"containers":[{"name":"app","image":"example/api:1.8.2","args":["serve","--port=8080"],"env":[{"name":"LOG_LEVEL","value":"info"},{"name":"TOKEN","valueFrom":{"secretKeyRef":{"name":"api","key":"token"}}}],"ports":[{"containerPort":8080,"name":"http"}],"volumeMounts":[{"mountPath":"/a","name":"data"},{"mountPath":"/b","name":"data"}]},{"name":"proxy","image":"example/proxy:3"}]}}}},{"kind":"ReplicaSet","metadata":{"name":"other-1","creationTimestamp":"2026-12-20T08:00:00Z","annotations":{"deployment.kubernetes.io/revision":"99"},"ownerReferences":[{"kind":"Deployment","name":"other"}]},"spec":{"template":{"metadata":{"creationTimestamp":null,"labels":{"app":"api","pod-template-hash":"0.1"}},"spec":{"containers":[{"name":"app","image":"example/api:0.0.1","args":["serve","--port=8080"],"env":[{"name":"LOG_LEVEL","value":"info"},{"name":"TOKEN","valueFrom":{"secretKeyRef":{"name":"api","key":"token"}}}],"ports":[{"containerPort":8080,"name":"http"}],"volumeMounts":[{"mountPath":"/a","name":"data"},{"mountPath":"/b","name":"data"}]},{"name":"proxy","image":"example/proxy:3"}]}}}}]}
+JSON
+    ;;
+*"get controllerrevisions --selector=app=worker -o json")
+    cat <<'JSON'
+{"kind":"List","items":[{"kind":"ControllerRevision","metadata":{"name":"worker-aa","creationTimestamp":"2026-12-10T08:00:00Z","ownerReferences":[{"kind":"StatefulSet","name":"worker"}]},"revision":1,"data":{"spec":{"template":{"$patch":"replace","spec":{"containers":[{"name":"worker","image":"example/worker:1"}]}}}}},{"kind":"ControllerRevision","metadata":{"name":"worker-bb","creationTimestamp":"2026-12-10T08:00:00Z","ownerReferences":[{"kind":"StatefulSet","name":"worker"}]},"revision":2,"data":{"spec":{"template":{"$patch":"replace","spec":{"containers":[{"name":"worker","image":"example/worker:2"}]}}}}}]}
+JSON
+    ;;
+# FLOW_FAKE_ROLLOUT=stuck shows a rollout whose new pod keeps crashing.
+*"get deployments api -o jsonpath={.metadata.generation}"*)
+    if [ "$FLOW_FAKE_ROLLOUT" = stuck ]; then printf '7\t7\t3\t4\t1\t3\t\tRollingUpdate\t\tReplicaSetUpdated\t\t{"matchLabels":{"app":"api"}}'
+    else printf '7\t7\t3\t3\t3\t3\t\t\t\tNewReplicaSetAvailable\t\t{"matchLabels":{"app":"api"}}'; fi ;;
+*"get replicasets,pods --selector=app=api -o jsonpath="*)
+    printf 'ReplicaSet\tapi-6b2d\tapi\t15\t\t\t \nReplicaSet\tapi-7d9f\tapi\t14\t\t\t \n'
+    if [ "$FLOW_FAKE_ROLLOUT" = stuck ]; then
+        printf 'Pod\tapi-6b2d-1\tapi-6b2d\t\t\tFalse\tCrashLoopBackOff \nPod\tapi-7d9f-1\tapi-7d9f\t\t\tTrue\t \n'
+    else printf 'Pod\tapi-6b2d-1\tapi-6b2d\t\t\tTrue\t \nPod\tapi-6b2d-2\tapi-6b2d\t\t\tTrue\t \nPod\tapi-6b2d-3\tapi-6b2d\t\t\tTrue\t \n'; fi ;;
+*"-n shop set image deployments/api app=example/api:denied --dry-run=server")
+    echo 'error: failed to patch image update to pod template: admission webhook "policy.example" denied the request: tag not allowed' >&2
+    exit 1 ;;
+*"-n shop set image deployments/api app=example/api:untried --dry-run=server")
+    echo 'Error from server (BadRequest): admission webhook "old.example" does not support dry run' >&2
+    exit 1 ;;
+*"-n shop set image deployments/api app=example/api:"*" --dry-run=server") echo 'deployment.apps/api image updated (server dry run)' ;;
+*"-n shop set image deployments/api app=example/api:"*) echo 'deployment.apps/api image updated' ;;
+*"-n shop rollout undo deployments/api --to-revision=14") echo 'deployment.apps/api skipped rollback (current template already matches revision 14)' ;;
+*"-n shop rollout undo deployments/api --to-revision=99")
+    echo 'error: unable to find specified revision 99 in history' >&2
+    exit 1 ;;
+*"-n shop rollout undo deployments/api --to-revision="*) echo 'deployment.apps/api rolled back' ;;
 *"-n shop delete pods "*" --wait=false") echo deleted ;;
 *"-n shop rollout restart deployments/api") echo restarted ;;
 *"-n shop scale deployments/api --replicas=5") echo scaled ;;

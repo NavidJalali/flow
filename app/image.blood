@@ -1,0 +1,195 @@
+/// Being in the dialog that changes a container's image.
+namespace flow
+
+/// An image being chosen, for the row the dialog was opened on.
+pub struct ImageForm {
+    place: Place
+    workload: Workload
+    name: id.ObjectName
+    /// Nothing is known of its containers yet.
+    asking: bool
+    trouble: str
+    containers: Vec<ContainerImage>
+    at: u64
+    text: str
+    /// Typed by the user. Until then the first letter takes its place.
+    typed: bool
+    /// 0 for the version in use, and from 1 those used before.
+    picked: u64
+    from: Option<id.Revision>
+    keeper: Option<str>
+}
+
+/// The longest thing that can be typed: a whole image with a digest.
+const MAX_IMAGE_LENGTH: u64 = 512
+
+priv fn open_image(mut s: State, place: Place, workload: Workload, name: id.ObjectName) {
+    s.image_form = .Some(ImageForm {
+        place: place.clone(),
+        workload,
+        name: name.clone(),
+        asking: true,
+        trouble: "",
+        containers: [],
+        at: 0,
+        text: "",
+        typed: false,
+        picked: 0,
+        from: .None,
+        keeper: .None,
+    })
+    s.mode = .Image
+    s.outbox.push(.Past { place: place.clone(), workload, name: name.clone() })
+}
+
+priv fn pick_container(mut form: ImageForm, at: u64) {
+    if form.containers.get_view(at) is .Some(found) {
+        form.text = found.image.version()
+        form.at = at
+        form.typed = false
+        form.picked = 0
+    }
+}
+
+priv fn pick_used(mut form: ImageForm, picked: u64) {
+    if form.at >= form.containers.len() { return }
+    if picked == 0 {
+        form.text = form.containers[form.at].image.version()
+    } else if form.containers[form.at].used.get_view(picked - 1) is .Some(image) {
+        form.text = image.version()
+    } else {
+        return
+    }
+    form.picked = picked
+    form.typed = false
+}
+
+/// The image that is typed or picked now, if it is one.
+pub fn ImageForm.wanted(form: ImageForm) -> Option<id.ImageRef> {
+    match form.containers.get_view(form.at) {
+        .Some(found) => (try found.image.changed_to(form.text)).ok(),
+        .None => .None,
+    }
+}
+
+/// Takes what is known of the workload the dialog is for. `None` if nothing.
+priv fn learn_images(mut s: State, place: Place, workload: Workload, name: id.ObjectName, past: Option<Past>, trouble: str) {
+    if s.image_form is .Some(open) {
+        if !open.asking || open.place != place || open.workload != workload || open.name != name { return }
+        let form = open.clone()
+        form.asking = false
+        form.trouble = trouble.clone()
+        if past is .Some(found) {
+            form.containers = found.containers.clone()
+            form.keeper = found.keeper.clone()
+            if !found.versions.is_empty() { form.from = .Some(found.versions[0].revision) }
+            if form.containers.is_empty() { form.trouble = "it has no image that can be changed" }
+        }
+        pick_container(mut form, 0)
+        s.image_form = .Some(move form)
+    }
+}
+
+/// Has the cluster try it, while the question is already on screen.
+priv fn ask_image(mut s: State, form: ImageForm) {
+    if form.at >= form.containers.len() { return }
+    let image = match form.wanted() {
+        .Some(found) => found.clone(),
+        .None => {
+            s.notice = .Problem { text: "That is not a tag, a digest or an image." }
+            return
+        }
+    }
+    let container = form.containers[form.at].container.clone()
+    let old = form.containers[form.at].image.clone()
+    if image == old {
+        s.notice = .Hint { text: "This image is in use already." }
+        return
+    }
+    let warning = "${container.as_str()}: ${old.as_str()}\n→ ${image.as_str()}\nIts pods will be replaced."
+    if form.keeper is .Some(keeper) { warning.push("\n$keeper manages this, and may put its version back.") }
+    let place = form.place.clone()
+    let name = form.name.clone()
+    s.outbox.push(.TryImage { place: place.clone(), workload: form.workload, name: name.clone(), container: container.clone(), image: image.clone() })
+    confirm(mut s, .SetImage { place, workload: form.workload, name, container, image, from: form.from }, warning, false)
+}
+
+/// Takes what the cluster said, if the question is still about the same change.
+priv fn hear_trial(mut s: State, place: Place, workload: Workload, name: id.ObjectName, container: id.ContainerName, image: id.ImageRef, trial: Trial) {
+    if s.mode != Mode.Confirm || s.warning_ready { return }
+    let same = match s.pending {
+        .Some(.SetImage { place: p, workload: w, name: n, container: c, image: i, from: _ }) =>
+            p == place && w == workload && n == name && c == container && i == image,
+        _ => false,
+    }
+    if !same { return }
+    match trial {
+        .Accepted => s.warning.push("\nThe cluster accepts it, but has not looked for the image."),
+        .Untried => s.warning.push("\nThe cluster cannot try this out first."),
+        .Refused { error } => {
+            s.warning.push("\n✖ Refused: $error")
+            return
+        }
+    }
+    s.warning_ready = true
+}
+
+priv fn type_image(mut form: ImageForm, text: str) {
+    if form.containers.is_empty() { return }
+    if !form.typed { form.text = "" }
+    form.typed = true
+    for c in text.chars() {
+        if is_printable(c) && c != ' ' && form.text.len() < MAX_IMAGE_LENGTH { std.text.push_scalar(mut form.text, c) }
+    }
+}
+
+priv fn on_image_key(mut s: State, code: u32) {
+    let form = match s.image_form {
+        .Some(open) => open.clone(),
+        .None => return,
+    }
+    if code == terminal.KEY_ESCAPE {
+        s.image_form = .None
+        s.mode = .List
+        return
+    }
+    if code == terminal.KEY_ENTER {
+        ask_image(mut s, form)
+        return
+    }
+    if code == terminal.KEY_TAB {
+        if form.containers.len() > 1 { pick_container(mut form, (form.at + 1) % form.containers.len()) }
+    } else if code == terminal.KEY_DOWN {
+        pick_used(mut form, form.picked + 1)
+    } else if code == terminal.KEY_UP {
+        pick_used(mut form, std.u64.saturating_sub(form.picked, 1))
+    } else if code == terminal.KEY_BACKSPACE {
+        form.text = drop_last(form.text)
+        form.typed = true
+    } else if is_printable(code) {
+        let letter = ""
+        std.text.push_scalar(mut letter, code)
+        type_image(mut form, letter)
+    }
+    s.image_form = .Some(move form)
+}
+
+/// Pasted text is only ever text: where nothing is being typed, it does nothing,
+/// so that it can never act as keys.
+pub fn on_paste(mut s: State, text: str) {
+    if s.mode == Mode.Image {
+        if s.image_form is .Some(open) {
+            let form = open.clone()
+            type_image(mut form, text)
+            s.image_form = .Some(move form)
+        }
+    } else if s.mode == Mode.Find {
+        for c in text.trim().chars() {
+            if is_printable(c) { on_find_key(mut s, c) }
+        }
+    } else if s.mode == Mode.Search || s.mode == Mode.LogSearch {
+        for c in text.trim().chars() {
+            if is_printable(c) { on_search_key(mut s, c, s.mode == Mode.LogSearch) }
+        }
+    }
+}

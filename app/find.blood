@@ -1,0 +1,150 @@
+/// Finding text in a manifest or a description. Unlike the search of a list it
+/// hides nothing, since a line there means little without those around it.
+namespace flow
+
+pub struct Finder {
+    text: str
+    /// The lines that have it.
+    hits: Vec<u64>
+    /// Which of them is the current one.
+    at: u64
+    /// The line at the top when the search began, where it looks first.
+    from: u64
+}
+
+pub fn Finder.none() -> Finder { Finder { text: "", hits: [], at: 0, from: 0 } }
+
+/// Where `word` is in `line` at or after `from`, whatever the case of letters.
+pub fn find_word(line: str, word: str, from: u64) -> Option<u64> {
+    if word.is_empty() || word.len() > line.len() { return .None }
+    for start in from..line.len() - word.len() + 1 {
+        let same: u64 = 0
+        while same < word.len() && lowered(line.byte(start + same)) == lowered(word.byte(same)) { same += 1 }
+        if same == word.len() { return .Some(start) }
+    }
+    .None
+}
+
+/// Looks again, and goes to the first hit from where the search began.
+pub fn Finder.look(mut f: Finder, lines: Vec<str>) {
+    f.hits.clear()
+    f.at = 0
+    let ahead = false
+    for i in 0..lines.len() {
+        if find_word(lines[i], f.text, 0) is .None { continue }
+        if i >= f.from && !ahead {
+            f.at = f.hits.len()
+            ahead = true
+        }
+        f.hits.push(i)
+    }
+}
+
+/// The line of the current hit.
+pub fn Finder.line(f: Finder) -> Option<u64> { f.hits.get_cloned(f.at) }
+
+/// Such as `2 of 7 lines`.
+pub fn Finder.count(f: Finder) -> str {
+    if f.text.is_empty() { return "" }
+    if f.hits.is_empty() { return "not found" }
+    "${f.at + 1} of ${f.hits.len()} ${if f.hits.len() == 1 { "line" } else { "lines" }}"
+}
+
+/// The line at the top of the screen.
+priv fn top_line(s: State) -> u64 {
+    if base_mode(s) != Mode.Describe { return s.yaml_top }
+    match s.description.rows.get_view(s.description.top) {
+        .Some(row) => row.line,
+        .None => 0,
+    }
+}
+
+/// Whether all of a line of the description is on screen.
+priv fn is_described_in_view(s: State, line: u64) -> bool {
+    let rows = s.description.rows.len()
+    let end = std.num.min(s.description.top + s.page_size, rows)
+    if s.description.top >= end { return false }
+    let starts = s.description.rows[s.description.top]
+    let begins = starts.line < line || (starts.line == line && starts.span.from == 0)
+    begins && s.description.rows[end - 1].line >= line && (end == rows || s.description.rows[end].line > line)
+}
+
+/// Scrolls only if the current hit is not on screen.
+priv fn show_hit(mut s: State) {
+    let line = match s.finder.line() {
+        .Some(found) => found,
+        .None => return,
+    }
+    if base_mode(s) == Mode.Describe {
+        if !is_described_in_view(s, line) { s.description.wanted = .Some(line) }
+    } else if line < s.yaml_top || line >= s.yaml_top + s.page_size {
+        // Some of what comes before it says what it belongs to.
+        s.yaml_top = std.u64.saturating_sub(line, s.page_size / 3)
+    }
+}
+
+/// Also needed when the text arrives after the search began.
+priv fn look_again(mut s: State) {
+    if s.finder.text.is_empty() {
+        s.finder.hits.clear()
+        return
+    }
+    if base_mode(s) == Mode.Describe { s.finder.look(s.description.text.lines) } else { s.finder.look(s.yaml_lines) }
+    show_hit(mut s)
+}
+
+priv fn begin_find(mut s: State) {
+    let from = top_line(s)
+    s.find_over = s.mode
+    s.finder = Finder.none()
+    s.finder.from = from
+    s.mode = .Find
+}
+
+priv fn go_to_line(mut s: State, line: u64) {
+    if base_mode(s) == Mode.Describe { s.description.wanted = .Some(line) } else { s.yaml_top = line }
+}
+
+priv fn on_find_key(mut s: State, code: u32) {
+    if code == terminal.KEY_ENTER {
+        s.mode = s.find_over
+        return
+    }
+    if code == terminal.KEY_ESCAPE {
+        // As if nothing had been searched for.
+        let from = s.finder.from
+        s.mode = s.find_over
+        s.finder = Finder.none()
+        go_to_line(mut s, from)
+        return
+    }
+    if code == terminal.KEY_BACKSPACE {
+        s.finder.text = drop_last(s.finder.text)
+    } else if is_printable(code) {
+        std.text.push_scalar(mut s.finder.text, code)
+    } else {
+        return
+    }
+    look_again(mut s)
+}
+
+/// The keys of a search that is done being typed. Answers whether it was one.
+priv fn on_found_key(mut s: State, code: u32) -> bool {
+    if code == '/' {
+        begin_find(mut s)
+        return true
+    }
+    if s.finder.text.is_empty() { return false }
+    let count = s.finder.hits.len()
+    if code == terminal.KEY_ESCAPE {
+        s.finder = Finder.none()
+    } else if code == 'n' || code == 'N' {
+        if count > 0 {
+            s.finder.at = (s.finder.at + if code == 'n' { 1 } else { count - 1 }) % count
+            show_hit(mut s)
+        }
+    } else {
+        return false
+    }
+    true
+}

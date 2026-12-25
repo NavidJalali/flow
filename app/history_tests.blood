@@ -1,0 +1,191 @@
+namespace flow
+
+priv fn number(raw: str) -> id.Revision fails { std.Malformed } { id.Revision.parse(raw)? }
+
+/// A version `raw` that differs in `count` settings.
+priv fn version(raw: str, count: u64) -> Version fails { std.Malformed } {
+    let changes: Vec<Change> = []
+    for i in 0..count {
+        changes.push(Change { path: "app › env › KEY-$i", before: .Some("old-$i"), after: .Some("new-$i") })
+    }
+    let images: Vec<str> = []
+    images.push("example/api:$raw")
+    Version { revision: number(raw)?, made: .Some(Age { seconds: 7200 }), images, summary: "KEY-0", changes }
+}
+
+/// The history of `api`, with versions 14, 13 and 12.
+priv fn in_history(key: u32, keeper: Option<str>, count: u64) -> State fails { std.Malformed } {
+    let s = on_workloads(key, "api")?
+    let _ = press(mut s, 'h')
+    let versions: Vec<Version> = []
+    for raw in ["14", "13", "12"] {
+        versions.push(version(raw, count)?)
+    }
+    let workload: Workload = if key == '2' { .Deployment } else { .StatefulSet }
+    apply(mut s, .Past { place: place_of("c1", "shop")?, workload, name: object("api")?, past: Past { versions, keeper: keeper.clone(), containers: [] } })
+    let _ = sent(mut s)
+    s
+}
+
+priv fn began(before: Option<id.Revision>) -> State fails { std.Malformed } {
+    let s = on_workloads('2', "api")?
+    s.unfinished = 1
+    apply(mut s, .RolloutBegan { place: place_of("c1", "shop")?, workload: .Deployment, name: object("api")?, before, note: "Rolling api back to 13" })
+    s
+}
+
+priv fn progress(stage: Stage, ready: u64, failing: u64) -> Progress fails { std.Malformed } {
+    Progress { stage, ready, wanted: 10, failing, revision: .Some(number("15")?) }
+}
+
+test "h asks for the versions of a workload, and of nothing else" {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, 'h')
+    assert s.mode == Mode.History && sent(mut s) == "past c1 shop deployments api"
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.List && s.history.name is .None
+    let pods = opened("api")?
+    let _ = press(mut pods, 'h')
+    assert pods.mode == Mode.List && sent(mut pods) == ""
+}
+
+test "enter goes back to the version before this one, once confirmed" {
+    let s = in_history('2', .None, 1)?
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.Confirm && sent(mut s) == ""
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "roll back c1 shop deployments api to 13"
+    assert s.mode == Mode.List && s.unfinished == 1
+}
+
+test "refusing returns to the same version" {
+    let s = in_history('2', .None, 1)?
+    let _ = press(mut s, 'j')
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, 'n')
+    assert s.mode == Mode.History && s.history.cursor == 2 && sent(mut s) == ""
+}
+
+test "the version in use cannot be gone back to" {
+    let s = in_history('2', .None, 1)?
+    let _ = press(mut s, 'k')
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.History && s.notice is .Hint { .. }
+}
+
+test "the question warns of what may get in the way" {
+    let s = in_history('3', .Some("Argo CD"), 2)?
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let app = drawn(mut s, 100, 24)
+    assert app.contains("Roll stateful set api back to 13?") && app.contains("Changes 2 settings.")
+    assert app.contains("Argo CD manages this") && app.contains("deleted by hand")
+    assert app.contains("namespace shop") && app.contains("context c1")
+}
+
+test "a history that arrives after leaving, or for another workload, is ignored" {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, 'h')
+    let versions: Vec<Version> = []
+    versions.push(version("3", 1)?)
+    let past = Past { versions, keeper: .None, containers: [] }
+    apply(mut s, .Past { place: place_of("c1", "shop")?, workload: .Deployment, name: object("db")?, past: past.clone() })
+    assert !s.history.loaded
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    apply(mut s, .Past { place: place_of("c1", "shop")?, workload: .Deployment, name: object("api")?, past })
+    assert !s.history.loaded && s.mode == Mode.List
+}
+
+test "shows the versions, and what the one under the cursor would change" {
+    let s = in_history('2', .Some("Argo CD"), 1)?
+    let app = drawn(mut s, 110, 20)
+    assert app.contains("api › History") && app.contains("example/api:13") && app.contains("120m")
+    assert app.contains("Going back from 14 to 13 changes") && app.contains("managed by Argo CD")
+    assert app.contains("- app › env › KEY-0: old-0") && app.contains("+ app › env › KEY-0: new-0")
+    let _ = press(mut s, 'k')
+    assert drawn(mut s, 110, 20).contains("14 is in use. It changed")
+}
+
+test "says so when there is no history, or it cannot be read" {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, 'h')
+    assert drawn(mut s, 80, 12).contains("Loading...")
+    apply(mut s, .PastFailed { place: place_of("c1", "shop")?, workload: .Deployment, name: object("api")?, error: "replicasets is forbidden" })
+    assert drawn(mut s, 80, 12).contains("replicasets is forbidden")
+    let none: Vec<Version> = []
+    apply(mut s, .Past { place: place_of("c1", "shop")?, workload: .Deployment, name: object("api")?, past: Past { versions: none, keeper: .None, containers: [] } })
+    assert drawn(mut s, 80, 12).contains("kept no versions")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.History
+}
+
+test "a long list of changes scrolls to its end and no further" {
+    let s = in_history('2', .None, 40)?
+    for _ in 0..30u64 {
+        let _ = press(mut s, ' ')
+        let _ = drawn(mut s, 100, 20)
+    }
+    assert drawn(mut s, 100, 20).contains("new-39")
+    let _ = press(mut s, terminal.KEY_PAGE_UP)
+    assert !drawn(mut s, 100, 20).contains("new-39")
+}
+
+test "history passes no control sequences on, and fits any size" {
+    let s = in_history('2', .Some("Argo CD"), 1)?
+    s.history.past.versions[1].changes[0].after = .Some("x\u{1b}]0;pwned\u{7}\n日本語日本語 🎉")
+    s.history.past.versions[1].images[0] = "\u{1b}]0;pwned\u{7}"
+    s.history.width = 0
+    assert !drawn(mut s, 90, 20).ansi_str().contains("\u{1b}]0;pwned")
+    for size in [(140u16, 30u16), (24u16, 8u16), (10u16, 3u16), (2u16, 2u16), (1u16, 1u16)] {
+        let _ = drawn(mut s, size.0, size.1)
+    }
+}
+
+test "a change is followed, and shows how far it is" {
+    let s = began(.Some(number("14")?))?
+    assert s.unfinished == 0 && s.rollout_outbox.len() == 1
+    assert drawn(mut s, 100, 20).contains("Rolling api back to 13...")
+    apply(mut s, .Progressed { rollout: id.RolloutId.first(), progress: progress(.Rolling, 7, 1)? })
+    let app = drawn(mut s, 100, 20)
+    assert app.contains("7/10 ready") && app.contains("✖ 1 failing") && app.contains("u undo")
+    let _ = press(mut s, 'j')
+    assert s.rollout is .Some(_)
+    apply(mut s, .ProgressFailed { rollout: id.RolloutId.first(), error: "demo outage" })
+    let app = drawn(mut s, 100, 20)
+    assert app.contains("7/10 ready") && app.contains("demo outage")
+}
+
+test "news of an earlier rollout is not taken for this one" {
+    let s = began(.None)?
+    apply(mut s, .RolloutBegan { place: place_of("c1", "shop")?, workload: .Deployment, name: object("api")?, before: .None, note: "Restarting api" })
+    apply(mut s, .Progressed { rollout: id.RolloutId.first(), progress: progress(.Finished, 10, 0)? })
+    assert drawn(mut s, 100, 20).contains("Restarting api...")
+}
+
+test "u goes back to the version before, and can itself be undone" {
+    let s = began(.Some(number("14")?))?
+    apply(mut s, .Progressed { rollout: id.RolloutId.first(), progress: progress(.Finished, 10, 0)? })
+    assert drawn(mut s, 100, 20).contains("✔ api is done, 10/10 ready")
+    let _ = press(mut s, 'u')
+    assert s.mode == Mode.Confirm
+    if s.pending is .Some(.RollBack { from, .. }) { assert from == Option<id.Revision>.Some(number("15")?) } else { assert false }
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "roll back c1 shop deployments api to 14"
+}
+
+test "a restart has nothing to undo, and says where to look" {
+    let s = began(.None)?
+    assert !drawn(mut s, 100, 20).contains("u undo")
+    let _ = press(mut s, 'u')
+    assert s.mode == Mode.List && s.notice is .Hint { .. }
+}
+
+test "a finished rollout goes away with the next key, a running one with esc" {
+    let s = began(.None)?
+    s.rollout_outbox.clear()
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.rollout is .None && s.rollout_outbox.len() == 1
+    let t = began(.None)?
+    apply(mut t, .Progressed { rollout: id.RolloutId.first(), progress: progress(.Finished, 10, 0)? })
+    let _ = press(mut t, 'j')
+    assert t.rollout is .None
+}

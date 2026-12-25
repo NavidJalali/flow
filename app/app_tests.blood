@@ -19,6 +19,16 @@ priv fn describe(req: Request) -> str {
         .Restart { place, workload, name } => "restart ${at(place)} ${workload.kubectl()} ${name.as_str()}",
         .Scale { place, workload, name, replicas } =>
             "scale ${at(place)} ${workload.kubectl()} ${name.as_str()} $replicas",
+        .Past { place, workload, name } => "past ${at(place)} ${workload.kubectl()} ${name.as_str()}",
+        .RollBack { place, workload, name, from: _, to } =>
+            "roll back ${at(place)} ${workload.kubectl()} ${name.as_str()} to ${to.as_str()}",
+        .SetImage { place, workload, name, container, image, from: _ } =>
+            "image ${at(place)} ${workload.kubectl()} ${name.as_str()} ${container.as_str()}=${image.as_str()}",
+        .ReadForEdit { target, name } => "read ${target.resource.kubectl()} ${name.as_str()}",
+        .TryEdit { target, name, attempt, .. } => "try edit $attempt ${target.resource.kubectl()} ${name.as_str()}",
+        .SaveEdit { target, name, .. } => "save ${target.resource.kubectl()} ${name.as_str()}",
+        .TryImage { place, workload, name, container, image } =>
+            "try ${at(place)} ${workload.kubectl()} ${name.as_str()} ${container.as_str()}=${image.as_str()}",
     }
 }
 

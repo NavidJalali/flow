@@ -1,0 +1,193 @@
+/// Being in the history of a workload, going back to a version in it, and the
+/// rollout that follows a change.
+namespace flow
+
+/// A row of what a version would change: a piece of one side of one setting.
+pub struct ChangeRow {
+    text: str
+    added: bool
+}
+
+pub struct History {
+    place: Option<Place>
+    workload: Workload
+    name: Option<id.ObjectName>
+    loaded: bool
+    error: str
+    past: Past
+    cursor: u64
+    /// The changes of the version under the cursor, wrapped to `width`. Worked
+    /// out again only when either changes.
+    rows: Vec<ChangeRow>
+    width: u64
+    /// The first row of them on screen. The view keeps it from going past the end.
+    top: u64
+}
+
+/// The last change that was made, while its pods are being replaced.
+pub struct Rollout {
+    rollout: id.RolloutId
+    place: Place
+    workload: Workload
+    name: id.ObjectName
+    /// What was asked for, in words.
+    words: str
+    /// The version to go back to, where it is known.
+    before: Option<id.Revision>
+    progress: Option<Progress>
+    error: str
+}
+
+pub fn History.none() -> History {
+    History {
+        place: .None,
+        workload: .Deployment,
+        name: .None,
+        loaded: false,
+        error: "",
+        past: Past { versions: [], keeper: .None, containers: [] },
+        cursor: 0,
+        rows: [],
+        width: 0,
+        top: 0,
+    }
+}
+
+pub fn History.is_of(h: History, place: Place, workload: Workload, name: id.ObjectName) -> bool {
+    h.workload == workload && h.place == Option<Place>.Some(place.clone()) && h.name == Option<id.ObjectName>.Some(name.clone())
+}
+
+priv fn show_history(mut s: State, place: Place, workload: Workload, name: id.ObjectName) {
+    s.mode = .History
+    s.history = History.none()
+    s.history.place = .Some(place.clone())
+    s.history.workload = workload
+    s.history.name = .Some(name.clone())
+    s.outbox.push(.Past { place: place.clone(), workload, name: name.clone() })
+}
+
+/// Starts on the version before the one in use: the one most likely wanted.
+pub fn History.take(mut h: History, past: Past) {
+    h.past = past.clone()
+    h.cursor = if past.versions.len() > 1 { 1 } else { 0 }
+    h.width = 0
+    h.error = ""
+    h.loaded = true
+}
+
+priv fn move_history(mut h: History, position: u64) {
+    if position >= h.past.versions.len() { return }
+    h.cursor = position
+    h.width = 0
+    h.top = 0
+}
+
+priv fn ask_roll_back(mut s: State) {
+    let place = match s.history.place {
+        .Some(found) => found.clone(),
+        .None => return,
+    }
+    let name = match s.history.name {
+        .Some(found) => found.clone(),
+        .None => return,
+    }
+    if s.history.cursor >= s.history.past.versions.len() { return }
+    if s.history.cursor == 0 {
+        s.notice = .Hint { text: "This version is in use already." }
+        return
+    }
+    let count = s.history.past.versions[s.history.cursor].changes.len()
+    let warning = "Changes $count ${if count == 1 { "setting" } else { "settings" }}. Its pods will be replaced."
+    if s.history.past.keeper is .Some(keeper) { warning.push("\n$keeper manages this, and may put its version back.") }
+    roll_back(mut s, .RollBack {
+        place,
+        workload: s.history.workload,
+        name,
+        from: .Some(s.history.past.versions[0].revision),
+        to: s.history.past.versions[s.history.cursor].revision,
+    }, warning)
+}
+
+priv fn roll_back(mut s: State, move request: Request, warning: str) {
+    let words = warning.clone()
+    if request is .RollBack { workload, .. } {
+        // Kubernetes waits for a pod that never becomes ready.
+        if workload == Workload.StatefulSet { words.push("\nA pod that is stuck may have to be deleted by hand.") }
+    }
+    confirm(mut s, move request, words, true)
+}
+
+priv fn on_history_key(mut s: State, code: u32) {
+    let cursor = s.history.cursor
+    if code == terminal.KEY_ESCAPE || code == 'q' || code == 'h' {
+        s.history = History.none()
+        s.mode = .List
+    } else if code == terminal.KEY_ENTER {
+        ask_roll_back(mut s)
+    } else if code == 'j' || code == terminal.KEY_DOWN {
+        move_history(mut s.history, cursor + 1)
+    } else if code == 'k' || code == terminal.KEY_UP {
+        move_history(mut s.history, std.u64.saturating_sub(cursor, 1))
+    } else if code == 'g' || code == terminal.KEY_HOME {
+        move_history(mut s.history, 0)
+    } else if code == 'G' || code == terminal.KEY_END {
+        move_history(mut s.history, std.u64.saturating_sub(s.history.past.versions.len(), 1))
+    } else if code == terminal.KEY_PAGE_DOWN || code == ' ' {
+        s.history.top += std.num.max(s.page_size / 2, 1)
+    } else if code == terminal.KEY_PAGE_UP {
+        s.history.top = std.u64.saturating_sub(s.history.top, std.num.max(s.page_size / 2, 1))
+    }
+}
+
+pub fn Rollout.is_finished(r: Rollout) -> bool {
+    match r.progress {
+        .Some(progress) => progress.stage == Stage.Finished,
+        .None => false,
+    }
+}
+
+priv fn begin_rollout(mut s: State, move rollout: Rollout) {
+    let next = rollout
+    next.rollout = s.next_rollout
+    s.next_rollout = s.next_rollout.next()
+    s.rollout_outbox.push(.Follow { rollout: next.rollout, place: next.place.clone(), workload: next.workload, name: next.name.clone() })
+    s.notice = .Quiet
+    s.rollout = .Some(move next)
+}
+
+priv fn hear_progress(mut s: State, about: id.RolloutId, progress: Option<Progress>, error: str) {
+    if s.rollout is .Some(shown) {
+        if shown.rollout != about { return }
+        let next = shown.clone()
+        if progress is .Some(_) { next.progress = progress }
+        next.error = error.clone()
+        s.rollout = .Some(move next)
+    }
+}
+
+/// Stops showing the rollout, which goes on by itself.
+priv fn dismiss_rollout(mut s: State) {
+    if s.rollout is .None { return }
+    s.rollout = .None
+    s.rollout_outbox.push(.Stop)
+}
+
+/// Asks to go back to how it was before the last change.
+priv fn undo_rollout(mut s: State) {
+    let last = match s.rollout {
+        .Some(found) => found.clone(),
+        .None => return,
+    }
+    let to = match last.before {
+        .Some(found) => found,
+        .None => {
+            s.notice = .Hint { text: "Nothing to undo here. h shows the versions of a workload." }
+            return
+        }
+    }
+    let from: Option<id.Revision> = match last.progress {
+        .Some(progress) => progress.revision,
+        .None => .None,
+    }
+    roll_back(mut s, .RollBack { place: last.place.clone(), workload: last.workload, name: last.name.clone(), from, to }, "Undoes the last change. Its pods will be replaced.")
+}

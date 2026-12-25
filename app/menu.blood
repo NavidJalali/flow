@@ -348,10 +348,13 @@ pub fn actions_for(page: Page, on: RowKey) -> Vec<Action> {
         if resource.is_pods() { actions.push(action('s', "s", "Shell")) }
         if resource.is_pods() { actions.push(action('v', "v", "Vitals")) }
         actions.push(action('y', "y", "YAML"))
+        actions.push(action('e', "e", "Edit"))
         actions.push(action('D', "D", "Describe"))
         if resource.forwardable() is .Some(_) { actions.push(action('p', "p", "Forward")) }
         if resource.is_pods() { actions.push(action('d', "d", "Delete")) }
         if resource.workload() is .Some(_) {
+            actions.push(action('h', "h", "History"))
+            actions.push(action('i', "i", "Image"))
             actions.push(action('r', "r", "Restart"))
             actions.push(action('s', "s", "Scale"))
         }

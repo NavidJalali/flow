@@ -1,0 +1,109 @@
+namespace flow
+
+priv fn deployments() -> Target fails { std.Malformed } { Target { place: demo("shop")?, resource: .Deployments } }
+
+priv fn api_name() -> id.ObjectName fails { std.Malformed } { id.ObjectName.parse("api")? }
+
+/// What trying `text`, made from `base`, comes to, in a few words.
+priv fn tried(base: str, text: str) -> str needs { std.sys.Process, std.sys.Clock } fails { std.Malformed } {
+    match try_edit(fake(), deployments()?, api_name()?, 1, base, text) {
+        .EditTried { attempt: _, outcome } => match outcome {
+            .Accepted { draft } => {
+                let undo = match draft.before {
+                    .Some(revision) => " undo to ${revision.as_str()}",
+                    .None => "",
+                }
+                "${changes_told(draft.changes)}$undo"
+            }
+            .Refused { error } => "refused: $error",
+            .Overtaken { fresh } => "overtaken by ${fresh.lines().len()} lines",
+        },
+        _ => "other",
+    }
+}
+
+priv fn manifest_of_api() -> str needs { std.sys.Process } fails { std.Malformed } {
+    match manifest_to_edit(fake(), deployments()?, api_name()?) {
+        .Editable { text, .. } => text.clone(),
+        _ => "",
+    }
+}
+
+test "the manifest goes in as input, and is only tried until it is saved" {
+    assert joined(replace_args(shop()?)) == "--context c1 --request-timeout=15s -n shop replace -f - -o name"
+    assert joined(try_replace_args(shop()?)) == "--context c1 --request-timeout=15s -n shop replace -f - --dry-run=server -o json"
+}
+
+test "says what the cluster would change, and what can be undone" {
+    provide { std.sys.Host } {
+        let text = manifest_of_api()?
+        assert tried(text, text)? == ""
+        let image = text.replace("api:1.9.0", "api:1.9.1")
+        assert tried(text, image)? == "app › image: example/api:1.9.0 → example/api:1.9.1 undo to 14"
+        // Going back to a version would leave the replicas as they are.
+        assert tried(text, image.replace("replicas: 3", "replicas: 5"))? == "app › image: example/api:1.9.0 → example/api:1.9.1; spec › replicas: 3 → 5"
+    }
+}
+
+test "a refusal is passed on whole" {
+    provide { std.sys.Host } {
+        let text = manifest_of_api()?
+        let said = tried(text, text.replace("replicas:", "replicaz:"))?
+        assert said.starts_with("refused: ") && said.contains("STDIN") && said.contains("spec.replicaz")
+    }
+}
+
+test "an edit can never land on another object, or overwrite blindly" {
+    provide { std.sys.Host } {
+        let text = manifest_of_api()?
+        assert tried(text, text.replace("name: api", "name: web"))?.starts_with("refused: This is no longer api")
+        assert tried(text, text.replace("  resourceVersion: \"41\"\n", ""))?.starts_with("refused: Leave metadata.resourceVersion")
+    }
+}
+
+test "an edit moves on to a version in which only the status is new" {
+    provide { std.sys.Host } {
+        let text = manifest_of_api()?
+        let older = text.replace("\"41\"", "\"40\"").replace("availableReplicas: 2", "availableReplicas: 1")
+        assert tried(older, older.replace("replicas: 3", "replicas: 4"))? == "spec › replicas: 3 → 4"
+        let other = older.replace("replicas: 3", "replicas: 9")
+        assert tried(other, other.replace("api:1.9.0", "api:2"))?.starts_with("overtaken by ")
+    }
+}
+
+test "only the version of the object itself is replaced, not one in its data" {
+    let base = "data:\n  resourceVersion: mine\nkind: ConfigMap\nmetadata:\n  name: x\n  resourceVersion: \"1\"\n"
+    let fresh = base.replace("\"1\"", "\"2\"")
+    assert moved_onto("# note\n$base", fresh) == Option<str>.Some("# note\n$fresh")
+    assert moved_onto("kind: ConfigMap\n", fresh) is .None
+}
+
+test "what was written is kept when someone else was first" {
+    let text = overtaken_text("a: 1\nb: 1\nc: 1\n", "a: 1\nb: 2\nb2: 2\nc: 1\n", "a: 9\n")
+    assert text.contains("from line 2") && text.contains("# b: 2\n# b2: 2\n#\na: 9\n") && !text.contains("# c: 1")
+}
+
+test "finds the lines that differ between their common start and end" {
+    assert differing("a b c".split(" "), "a x y c".split(" ")) == (1u64, 1u64, 2u64)
+    assert differing("a a".split(" "), "a a a".split(" ")) == (2u64, 0u64, 1u64)
+    assert differing("a".split(" "), "a".split(" ")) == (1u64, 0u64, 0u64)
+}
+
+test "saves a workload to be followed, and tells a conflict apart" {
+    provide { std.sys.Host } {
+        let text = manifest_of_api()?
+        assert summary(save_edit(fake(), deployments()?, api_name()?, text, .None)) == "began: Saved api"
+        match save_edit(fake(), deployments()?, api_name()?, text.replace("\"41\"", "\"40\""), .None) {
+            .ChangeFailed { error } => assert is_conflict(error),
+            _ => assert false,
+        }
+        let missing = Kubectl { program: "testdata/no-such-kubectl" }
+        assert summary(save_edit(missing, deployments()?, api_name()?, text, .None)).starts_with("change-failed: ")
+    }
+}
+
+test "only saving is seen through when flow quits" {
+    let target = Target { place: shop()?, resource: .Deployments }
+    assert changes_cluster(.SaveEdit { target: target.clone(), name: api_name()?, text: "", before: .None })
+    assert !changes_cluster(.TryEdit { target, name: api_name()?, attempt: 1, base: "", text: "" })
+}

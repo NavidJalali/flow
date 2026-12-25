@@ -1,0 +1,80 @@
+namespace flow
+
+priv fn image(raw: str) -> id.ImageRef fails { std.Malformed } { id.ImageRef.parse(raw)? }
+
+priv fn changed(from: str, to: str) -> str {
+    try { image(from)?.changed_to(to)?.as_str() } catch { std.Malformed { .. } => "refused" }
+}
+
+test "tells an image from its version, whatever colons it has" {
+    for each in [
+        ("nginx", "nginx", ""),
+        ("example/api:1.2", "example/api", "1.2"),
+        ("localhost:5000/api", "localhost:5000/api", ""),
+        ("localhost:5000/api:1", "localhost:5000/api", "1"),
+        ("r.io/a@sha256:ab", "r.io/a", "sha256:ab"),
+        ("r.io:1/a:2@sha256:ab", "r.io:1/a", "2@sha256:ab"),
+    ] {
+        let found = image(each.0)?
+        assert found.repository() == each.1 && found.version() == each.2 && found.as_str() == each.0
+    }
+}
+
+test "refuses what is not an image, or could be read as something else" {
+    for bad in ["", "-a", "a b", "a:", "a:-1", "a:1:2", "a=b", "a,b", "a@", "a@sha", "a:1\n", ":1", "a:é"] {
+        assert (try id.ImageRef.parse(bad)).is_err()
+    }
+}
+
+test "a version changes only the version, and a whole image everything" {
+    assert changed("r.io:1/api:1.2", "1.3") == "r.io:1/api:1.3"
+    assert changed("api@sha256:ab", "1.3") == "api:1.3"
+    assert changed("api:1", "sha256:cd") == "api@sha256:cd"
+    assert changed("api:1@sha256:ab", "2@sha256:cd") == "api:2@sha256:cd"
+    assert changed("api:1", "r.io/other:7") == "r.io/other:7"
+    assert changed("api:1", "nginx:7") == "nginx:7"
+    assert changed("api:1", "") == "refused" && changed("api:1", "a b") == "refused"
+}
+
+test "names one container of one workload, and tries with the same words" {
+    let api = id.ObjectName.parse("api")?
+    let app = id.ContainerName.parse("app")?
+    let made = joined(image_args(shop()?, .Deployment, api, app, image("a/b:2")?))
+    assert made == "--context c1 --request-timeout=15s -n shop set image deployments/api app=a/b:2"
+    assert joined(try_image_args(shop()?, .Deployment, api, app, image("a/b:2")?)) == "$made --dry-run=server"
+}
+
+test "knows the containers and what they ran before, newest first" {
+    provide { std.sys.Host } {
+        let past = read_past(fake(), demo("shop")?, .Deployment, id.ObjectName.parse("api")?)?
+        let seen: Vec<str> = []
+        for each in past.containers {
+            let used: Vec<str> = []
+            for old in each.used {
+                used.push(old.version())
+            }
+            seen.push("${each.container.as_str()} ${each.image.version()} [${std.text.join(used, " ")}]")
+        }
+        assert std.text.join(seen, "; ") == "app 1.9.0 [1.8.2 1.8.1]; proxy 3 []; migrate 1 []"
+    }
+}
+
+test "a trial tells apart accepted, refused and impossible to say" {
+    provide { std.sys.Host } {
+        let api = id.ObjectName.parse("api")?
+        let app = id.ContainerName.parse("app")?
+        let said: Vec<str> = []
+        for tag in ["1.9.1", "untried", "denied"] {
+            said.push(answer(.TryImage { place: demo("shop")?, workload: .Deployment, name: api.clone(), container: app.clone(), image: image("example/api:$tag")? }))
+        }
+        assert said[0] == "accepted" && said[1] == "untried" && said[2].starts_with("refused: ") && said[2].contains("tag not allowed")
+        assert answer(.SetImage { place: demo("shop")?, workload: .Deployment, name: api, container: app, image: image("example/api:1.9.1")?, from: .None }) == "began: Changing app of api to 1.9.1"
+    }
+}
+
+test "only the real change is seen through when flow quits" {
+    let api = id.ObjectName.parse("api")?
+    let app = id.ContainerName.parse("app")?
+    assert changes_cluster(.SetImage { place: shop()?, workload: .Deployment, name: api.clone(), container: app.clone(), image: image("a:1")?, from: .None })
+    assert !changes_cluster(.TryImage { place: shop()?, workload: .Deployment, name: api, container: app, image: image("a:1")? })
+}

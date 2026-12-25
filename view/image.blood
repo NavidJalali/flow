@@ -1,0 +1,49 @@
+/// Draws the dialog that changes a container's image.
+namespace flow
+
+/// How many of the versions used before are listed.
+const MAX_USED_ROWS: u64 = 5
+
+priv fn draw_used(form: ImageForm, room: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    if form.containers[form.at].used.is_empty() { return }
+    v.text(" ")
+    v.text("used before", pen(th.quiet))
+    let count = form.containers[form.at].used.len()
+    let first = if form.picked > MAX_USED_ROWS { form.picked - MAX_USED_ROWS } else { 0 }
+    for i in first..std.num.min(count, first + MAX_USED_ROWS) {
+        let on = form.picked == i + 1 && !form.typed
+        let text = ui.tokens.fit(form.containers[form.at].used[i].version(), std.u64.saturating_sub(room, 2), .Middle)
+        v.text("${if on { "▌ " } else { "  " }}$text", pen(if on { th.accent } else { th.text }))
+    }
+}
+
+priv fn draw_image_form(s: State, screen_width: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    if s.image_form is .Some(form) {
+        let room = std.num.max(std.num.min(std.u64.saturating_sub(screen_width, 8), 90), 1)
+        v.overlay("image", dialog_box(th)) { v =>
+            v.text(ui.tokens.fit(clean("Change the image of ${form.name.as_str()}"), room, .Middle), strong(th.title))
+            v.text(ui.tokens.fit(clean("namespace ${form.place.ns.as_str()}"), room, .Middle), pen(th.quiet))
+            v.text(ui.tokens.fit(clean("context ${form.place.context.as_str()}"), room, .Middle), pen(th.quiet))
+            v.text(" ")
+            if form.asking {
+                v.text("Loading...", pen(th.quiet))
+                return
+            }
+            if !form.trouble.is_empty() || form.at >= form.containers.len() {
+                v.text(ui.tokens.fit(clean("Cannot change it: ${form.trouble}"), room, .Right), pen(th.danger))
+                return
+            }
+            let several = if form.containers.len() > 1 { "  ${form.at + 1} of ${form.containers.len()}" } else { "" }
+            v.text(ui.tokens.fit("container ${form.containers[form.at].container.as_str()}$several", room, .Middle), pen(th.text))
+            v.text(ui.tokens.fit("version ${form.text}█", room, .Left), pen(th.accent))
+            let (whole, ink) = match form.wanted() {
+                .Some(image) => ("→ ${image.as_str()}", th.quiet),
+                .None => ("not a tag, a digest or an image", th.warn),
+            }
+            v.text(ui.tokens.fit(whole, room, .Middle), pen(ink))
+            draw_used(form, room, mut v)
+        }
+    }
+}

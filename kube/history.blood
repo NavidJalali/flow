@@ -1,0 +1,317 @@
+/// The versions of a workload that Kubernetes has kept, and what differs between
+/// them: setting by setting, since lines of YAML differ for no reason.
+namespace flow
+
+/// One setting of a pod template, such as `app › image`.
+pub struct Setting {
+    path: str
+    value: str
+}
+
+/// `None` where the setting is not there.
+pub struct Change {
+    path: str
+    before: Option<str>
+    after: Option<str>
+}
+
+pub struct Version {
+    revision: id.Revision
+    /// When it was first made, which a later rollback to it does not change.
+    made: Option<Age>
+    images: Vec<str>
+    /// How it differs from the version before it, in a few words.
+    summary: str
+    /// What going to it would change. For the one in use: what it changed.
+    changes: Vec<Change>
+}
+
+pub struct Past {
+    /// Newest first, so the first one is in use.
+    versions: Vec<Version>
+    /// A tool that manages the workload and may put its own version back.
+    keeper: Option<str>
+    /// What runs now.
+    containers: Vec<ContainerImage>
+}
+
+/// A version as Kubernetes keeps it.
+struct Snapshot {
+    revision: id.Revision
+    made_ns: Option<i64>
+    settings: Vec<Setting>
+}
+
+const RESTARTED_AT: str = "annotations › kubectl.kubernetes.io/restartedAt"
+
+pub fn workload_args(place: Place, workload: Workload, name: id.ObjectName) -> Vec<str> {
+    place_args(place, ["get", workload.kubectl(), name.as_str(), "-o", "json"])
+}
+
+/// The objects in which Kubernetes keeps the versions of a workload.
+pub fn versions_args(place: Place, workload: Workload, selector: str) -> Vec<str> {
+    let kind = match workload {
+        .Deployment => "replicasets",
+        .StatefulSet => "controllerrevisions",
+    }
+    place_args(place, ["get", kind, "--selector=$selector", "-o", "json"])
+}
+
+pub fn roll_back_args(place: Place, workload: Workload, name: id.ObjectName, to: id.Revision) -> Vec<str> {
+    place_args(place, ["rollout", "undo", "${workload.kubectl()}/${name.as_str()}", "--to-revision=${to.as_str()}"])
+}
+
+priv fn text_in(value: std.json.Value, path: [str]) -> Option<str> {
+    if path.len() == 0 { return value.as_str() }
+    match value.get_view(path[0]) {
+        .Some(inner) => text_in(inner, path[1..]),
+        .None => .None,
+    }
+}
+
+priv fn plain(value: std.json.Value) -> str { value.as_str() ?? value.encode() }
+
+/// The member that tells the items of a list apart, if every item has its own.
+priv fn list_key(items: std.json.Value) -> Option<str> {
+    // Two mounts can be of one volume, so where it is mounted comes first.
+    for key in ["mountPath", "name", "containerPort", "key"] {
+        let seen: Set<str> = Set.new()
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(item) {
+                if item.get_view(key) is .Some(value) { let _ = seen.insert(plain(value)) }
+            }
+        }
+        if seen.len() == items.len() { return .Some(key.clone()) }
+    }
+    .None
+}
+
+priv fn holds_objects(items: std.json.Value) -> bool {
+    match items.at_view(0) {
+        .Some(first) => first.is_object(),
+        .None => false,
+    }
+}
+
+priv fn under(path: str, key: str) -> str { if path.is_empty() { key.clone() } else { "$path › $key" } }
+
+/// Adds every setting in `value`. `skip` is the member its path names already.
+priv fn flatten(value: std.json.Value, path: str, skip: str, mut out: Vec<Setting>) {
+    if value.is_null() { return }
+    if value is .Object { keys, values } {
+        if keys.len() == 0 { out.push(Setting { path: path.clone(), value: "{}" }) }
+        for i in 0..keys.len() {
+            if keys[i] == skip || keys[i] == r"$patch" || keys[i] == "pod-template-hash" { continue }
+            // `app › env › LEVEL` says enough without a `value` after it.
+            let short = skip == "name" && keys[i] == "value"
+            flatten(values[i], if short { path.clone() } else { under(path, keys[i]) }, "", mut out)
+        }
+        return
+    }
+    if value.is_array() && holds_objects(value) {
+        let key = list_key(value)
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(item) {
+                let title = match key {
+                    .Some(member) => match item.get_view(member) {
+                        .Some(found) => plain(found),
+                        .None => "$i",
+                    },
+                    .None => "$i",
+                }
+                // Containers are what most settings are of, so they go unsaid.
+                let place = if path == "containers" { title } else { under(path, title) }
+                flatten(item, place, key ?? "", mut out)
+            }
+        }
+        return
+    }
+    out.push(Setting { path: path.clone(), value: plain(value) })
+}
+
+/// Every setting of a pod template.
+pub fn settings_of(template: std.json.Value) -> Vec<Setting> {
+    let out: Vec<Setting> = []
+    for part in ["spec", "metadata"] {
+        if template.get_view(part) is .Some(inner) { flatten(inner, "", "", mut out) }
+    }
+    out
+}
+
+priv fn by_path(settings: Vec<Setting>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for each in settings {
+        out.insert(each.path.clone(), each.value.clone())
+    }
+    out
+}
+
+/// What differs, images first.
+pub fn changes_between(before: Vec<Setting>, after: Vec<Setting>) -> Vec<Change> {
+    let old = by_path(before)
+    let new = by_path(after)
+    let images: Vec<Change> = []
+    let others: Vec<Change> = []
+    for each in after {
+        let was = old.lookup(each.path)
+        if was == Option<str>.Some(each.value.clone()) { continue }
+        let change = Change { path: each.path.clone(), before: was, after: .Some(each.value.clone()) }
+        if each.path.ends_with(" › image") { images.push(move change) } else { others.push(move change) }
+    }
+    for each in before {
+        if new.contains(each.path) { continue }
+        let change = Change { path: each.path.clone(), before: .Some(each.value.clone()), after: .None }
+        if each.path.ends_with(" › image") { images.push(move change) } else { others.push(move change) }
+    }
+    for each in others {
+        images.push(each.clone())
+    }
+    images
+}
+
+/// The changes in a few words. A restart makes a version too.
+pub fn summary_of(changes: Vec<Change>) -> str {
+    if changes.is_empty() { return "no changes" }
+    let named: Vec<str> = []
+    for each in changes {
+        if each.path == RESTARTED_AT { continue }
+        let parts = each.path.split(" › ")
+        named.push(parts[parts.len() - 1].clone())
+    }
+    if named.is_empty() { return "restarted" }
+    if named.len() == 1 { named[0].clone() } else { "${named[0]} +${named.len() - 1}" }
+}
+
+/// The tool that manages an object, going by the marks it leaves.
+pub fn keeper_of(root: std.json.Value) -> Option<str> {
+    if text_in(root, ["metadata", "annotations", "argocd.argoproj.io/tracking-id"]) is .Some(_) { return .Some("Argo CD") }
+    if text_in(root, ["metadata", "labels", "argocd.argoproj.io/instance"]) is .Some(_) { return .Some("Argo CD") }
+    if text_in(root, ["metadata", "labels", "kustomize.toolkit.fluxcd.io/name"]) is .Some(_) { return .Some("Flux") }
+    if text_in(root, ["metadata", "labels", "helm.toolkit.fluxcd.io/name"]) is .Some(_) { return .Some("Flux") }
+    if text_in(root, ["metadata", "annotations", "meta.helm.sh/release-name"]) is .Some(_) { return .Some("Helm") }
+    if text_in(root, ["metadata", "labels", "app.kubernetes.io/managed-by"]) == Option<str>.Some("Helm") { return .Some("Helm") }
+    .None
+}
+
+/// Labels can match what belongs to another workload.
+priv fn is_owned_by(item: std.json.Value, name: id.ObjectName) -> bool {
+    if item.get_view("metadata") is .Some(meta) {
+        if meta.get_view("ownerReferences") is .Some(owners) {
+            for i in 0..owners.len() {
+                if owners.at_view(i) is .Some(owner) {
+                    if text_in(owner, ["name"]) == Option<str>.Some(name.as_str()) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn revision_in(item: std.json.Value, workload: Workload) -> Option<id.Revision> {
+    let raw = match workload {
+        .Deployment => text_in(item, ["metadata", "annotations", "deployment.kubernetes.io/revision"]) ?? "",
+        .StatefulSet => match item.get_view("revision") {
+            .Some(number) => plain(number),
+            .None => "",
+        },
+    }
+    (try id.Revision.parse(raw)).ok()
+}
+
+priv fn template_settings(item: std.json.Value, workload: Workload) -> Vec<Setting> {
+    let none: Vec<Setting> = []
+    if workload == Workload.StatefulSet {
+        if item.get_view("data") is .Some(data) { return template_settings(data, .Deployment) }
+        return none
+    }
+    if item.get_view("spec") is .Some(spec) {
+        if spec.get_view("template") is .Some(template) { return settings_of(template) }
+    }
+    none
+}
+
+priv fn snapshot_of(item: std.json.Value, workload: Workload) -> Option<Snapshot> {
+    match revision_in(item, workload) {
+        .Some(revision) => {
+            let made = text_in(item, ["metadata", "creationTimestamp"]) ?? ""
+            let made_ns: Option<i64> = match try std.time.parse_rfc3339(made) {
+                .Ok(at) => .Some(at.ns),
+                .Err(_) => .None,
+            }
+            .Some(Snapshot { revision, made_ns, settings: template_settings(item, workload) })
+        }
+        .None => .None,
+    }
+}
+
+priv fn images_in(settings: Vec<Setting>) -> Vec<str> {
+    let out: Vec<str> = []
+    for each in settings {
+        if each.path.ends_with(" › image") && !each.path.starts_with("initContainers › ") { out.push(each.value.clone()) }
+    }
+    out
+}
+
+/// Reads the list that `versions_args` prints, newest first.
+priv fn read_snapshots(list: std.json.Value, workload: Workload, name: id.ObjectName) -> Vec<Snapshot> {
+    let kept: Vec<Snapshot> = []
+    if list.get_view("items") is .Some(items) {
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(item) {
+                if !is_owned_by(item, name) { continue }
+                if snapshot_of(item, workload) is .Some(found) { kept.push(found.clone()) }
+            }
+        }
+    }
+    kept.sort_by { a, b => if a.revision.is_after(b.revision) { Ordering.Less } else { Ordering.Greater } }
+    kept
+}
+
+/// Compares the versions with each other, as of `now_ns`.
+priv fn compare_versions(kept: Vec<Snapshot>, now_ns: i64) -> Vec<Version> {
+    let out: Vec<Version> = []
+    let nothing: Vec<Change> = []
+    for i in 0..kept.len() {
+        let oldest = i + 1 == kept.len()
+        let made_it = if oldest { nothing.clone() } else { changes_between(kept[i + 1].settings, kept[i].settings) }
+        let summary = if oldest { "oldest kept" } else { summary_of(made_it) }
+        let made: Option<Age> = match kept[i].made_ns {
+            .Some(at) => .Some(Age { seconds: if now_ns > at { ((now_ns - at) / 1_000_000_000).to_u64() } else { 0 } }),
+            .None => .None,
+        }
+        out.push(Version {
+            revision: kept[i].revision,
+            made,
+            images: images_in(kept[i].settings),
+            summary,
+            changes: if i == 0 { made_it } else { changes_between(kept[0].settings, kept[i].settings) },
+        })
+    }
+    out
+}
+
+priv fn json_of(text: str) -> std.json.Value fails { KubectlError } {
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail KubectlError { message: "kubectl printed something that is not JSON" },
+    }
+}
+
+priv fn read_past(kubectl: Kubectl, place: Place, workload: Workload, name: id.ObjectName) -> Past needs { std.sys.Process, std.sys.Clock } fails { KubectlError } {
+    let root = json_of(capture(kubectl, workload_args(place, workload, name))?)?
+    let selector = try {
+        let spec = root.get("spec")?
+        label_selector(spec.get("selector")?.encode())?
+    } catch {
+        std.NotFound => fail KubectlError { message: "${name.as_str()} has no pod selector" },
+        std.Malformed { .. } => fail KubectlError { message: "${name.as_str()} has no pod selector" },
+    }
+    let list = json_of(capture(kubectl, versions_args(place, workload, selector))?)?
+    let kept = read_snapshots(list, workload, name)
+    Past { versions: compare_versions(kept, std.time.wall_ns()), keeper: keeper_of(root), containers: read_images(root, kept) }
+}
+
+priv fn history(kubectl: Kubectl, move place: Place, workload: Workload, move name: id.ObjectName) -> Msg needs { std.sys.Process, std.sys.Clock } {
+    try { Msg.Past { place: place.clone(), workload, name: name.clone(), past: read_past(kubectl, place, workload, name)? } } catch {
+        KubectlError { message } => .PastFailed { place: place.clone(), workload, name: name.clone(), error: message },
+    }
+}

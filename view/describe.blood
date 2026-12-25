@@ -18,7 +18,7 @@ priv fn key_end(line: str) -> u64 {
     0
 }
 
-priv fn draw_description(d: Description, height: u64, mut v: tui.View<Msg>) {
+priv fn draw_description(d: Description, finder: Finder, height: u64, mut v: tui.View<Msg>) {
     let th = v.theme()
     v.text(" ")
     v.col(width: .Fill, height: .Fill, padding: .x(1)) { v =>
@@ -27,23 +27,23 @@ priv fn draw_description(d: Description, height: u64, mut v: tui.View<Msg>) {
         } else if !d.loaded {
             v.text("Loading...", pen(th.quiet))
         }
+        let hit = finder.line()
         let events = d.text.events ?? std.u64.MAX
         for i in d.top..d.rows.len() {
             if i - d.top >= height { break }
             let at = d.rows[i]
             let line: view str = d.text.lines[at.line]
-            let shown = line[at.span.from..at.span.to].clone()
             let ink = if at.line > events && line.trim().starts_with("Warning") { th.warn } else { th.text }
+            let current = hit == Option<u64>.Some(at.line)
+            let key = if at.line > events { 0u64 } else { key_end(line) }
             if at.span.from > 0 {
-                v.text("${" ".repeat(hang_of(line, d.width))}$shown", pen(ink))
+                v.row(height: .fixed(1)) { v =>
+                    v.text(" ".repeat(hang_of(line, d.width)))
+                    draw_found(line, at.span.from, at.span.to, 0, finder.text, current, ink, mut v)
+                }
                 continue
             }
-            let key = if at.line > events { 0u64 } else { std.num.min(key_end(line), shown.len()) }
-            v.rich(height: .fixed(1)) { v =>
-                if shown.is_empty() { v.span(" ", tui.Style {}) }
-                if key > 0 { v.span(shown[0..key].clone(), tui.Style { foreground: th.accent.foreground }) }
-                if key < shown.len() { v.span(shown[key..].clone(), tui.Style { foreground: ink.foreground }) }
-            }
+            draw_found(line, at.span.from, at.span.to, key, finder.text, current, ink, mut v)
         }
     }
 }

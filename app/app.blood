@@ -11,6 +11,8 @@ pub enum Mode {
     Yaml
     /// What kubectl says about one object, with its events.
     Describe
+    /// Typing what to find in either of those.
+    Find
     Scale
     Confirm
     Help
@@ -18,6 +20,12 @@ pub enum Mode {
     LogSearch
     /// One entry of the log, whole.
     LogEntry
+    /// The versions of one workload.
+    History
+    /// Filling in `State.image_form`.
+    Image
+    /// Looking at what `State.edit` would change.
+    Edit
     /// What one pod uses.
     Vitals
     /// Filling in `State.forward_form`.
@@ -59,7 +67,8 @@ pub struct Kept {
 }
 
 /// Work for the kubectl worker. Each change names exactly what it may touch:
-/// only a pod can be deleted, and only a workload restarted or scaled.
+/// only a pod can be deleted, and only a workload restarted, scaled,
+/// rolled back or given another image. An edit is of one manifest, looked at first.
 pub enum Request {
     Open { context: Option<id.ContextName> }
     Yaml { target: Target, name: id.ObjectName }
@@ -72,6 +81,17 @@ pub enum Request {
     DeletePod { place: Place, name: id.ObjectName }
     Restart { place: Place, workload: Workload, name: id.ObjectName }
     Scale { place: Place, workload: Workload, name: id.ObjectName, replicas: u64 }
+    /// The versions of a workload.
+    Past { place: Place, workload: Workload, name: id.ObjectName }
+    /// `from` is the version in use, if known, and what undoing goes back to.
+    RollBack { place: Place, workload: Workload, name: id.ObjectName, from: Option<id.Revision>, to: id.Revision }
+    SetImage { place: Place, workload: Workload, name: id.ObjectName, container: id.ContainerName, image: id.ImageRef, from: Option<id.Revision> }
+    ReadForEdit { target: Target, name: id.ObjectName }
+    /// Asks what an edited manifest would change, without changing anything.
+    TryEdit { target: Target, name: id.ObjectName, attempt: u64, base: str, text: str }
+    SaveEdit { target: Target, name: id.ObjectName, text: str, before: Option<id.Revision> }
+    /// Asks what the cluster thinks of it, without changing anything.
+    TryImage { place: Place, workload: Workload, name: id.ObjectName, container: id.ContainerName, image: id.ImageRef }
 }
 
 /// Results from the kubectl worker.
@@ -85,6 +105,16 @@ pub enum Msg {
     Containers { place: Place, name: id.ObjectName, roster: Roster }
     Owner { place: Place, name: id.ObjectName, owner: Owner }
     Done { note: str }
+    /// A change was accepted, and its pods are yet to follow.
+    RolloutBegan { place: Place, workload: Workload, name: id.ObjectName, before: Option<id.Revision>, note: str }
+    Progressed { rollout: id.RolloutId, progress: Progress }
+    ProgressFailed { rollout: id.RolloutId, error: str }
+    Editable { target: Target, name: id.ObjectName, text: str }
+    NotEditable { target: Target, name: id.ObjectName, error: str }
+    EditTried { attempt: u64, outcome: EditOutcome }
+    Past { place: Place, workload: Workload, name: id.ObjectName, past: Past }
+    Tried { place: Place, workload: Workload, name: id.ObjectName, container: id.ContainerName, image: id.ImageRef, trial: Trial }
+    PastFailed { place: Place, workload: Workload, name: id.ObjectName, error: str }
     ChangeFailed { error: str }
     Failed { error: str }
     LogLines { session: u64, lines: Vec<str> }
@@ -149,9 +179,23 @@ pub struct State {
     yaml_lines: Vec<str>
     yaml_top: u64
     description: Description
+    /// What is searched for in the manifest or description.
+    finder: Finder
+    find_over: Mode
+    history: History
+    image_form: Option<ImageForm>
+    edit: Option<Edit>
+    /// What to hand the terminal to an editor for.
+    editor: Option<EditorJob>
+    /// The last change made, until it is finished and seen.
+    rollout: Option<Rollout>
+    next_rollout: id.RolloutId
+    rollout_outbox: Vec<RolloutRequest>
     page_size: u64
     /// The exact request a confirmation will send. The dialog is drawn from it.
     pending: Option<Request>
+    /// What a confirmation was asked over, and goes back to if refused.
+    confirm_over: Mode
     current_replicas: u64
     warning: str
     warning_ready: bool
@@ -222,8 +266,18 @@ pub fn State.new() -> State {
         yaml_lines: [],
         yaml_top: 0,
         description: Description.none(),
+        finder: Finder.none(),
+        find_over: .Yaml,
+        history: History.none(),
+        image_form: .None,
+        edit: .None,
+        editor: .None,
+        rollout: .None,
+        next_rollout: id.RolloutId.first(),
+        rollout_outbox: [],
         page_size: 10,
         pending: .None,
+        confirm_over: .List,
         current_replicas: 0,
         warning: "",
         warning_ready: false,
@@ -298,7 +352,12 @@ pub fn on_key(mut s: State, code: u32, mods: u8) -> bool {
     if (mods & terminal.MOD_CTRL) != 0 { return code == 'c' }
     s.notice = .Quiet
     s.shell_asked = .None
-    let looking = s.mode == Mode.List || s.mode == Mode.Logs || s.mode == Mode.LogEntry || s.mode == Mode.Vitals || s.mode == Mode.Yaml || s.mode == Mode.Describe
+    take_back_edit(mut s)
+    // One that is finished has been seen by now, but can still be undone.
+    if s.rollout is .Some(rollout) {
+        if rollout.is_finished() && code != 'u' { s.rollout = .None }
+    }
+    let looking = s.mode == Mode.List || s.mode == Mode.Logs || s.mode == Mode.LogEntry || s.mode == Mode.Vitals || s.mode == Mode.Yaml || s.mode == Mode.Describe || s.mode == Mode.History || s.mode == Mode.Edit
     if looking && code == 't' {
         s.look_before = s.look
         open_menu(mut s, theme_menu(s.look))
@@ -313,6 +372,10 @@ pub fn on_key(mut s: State, code: u32, mods: u8) -> bool {
         .Menu => on_menu_key(mut s, code),
         .Yaml => on_yaml_key(mut s, code),
         .Describe => on_describe_key(mut s, code),
+        .Find => on_find_key(mut s, code),
+        .History => on_history_key(mut s, code),
+        .Image => on_image_key(mut s, code),
+        .Edit => on_edit_key(mut s, code),
         .Scale => on_scale_key(mut s, code),
         .Confirm => on_confirm_key(mut s, code),
         .Help => s.mode = .List,
@@ -372,13 +435,17 @@ pub fn apply(mut s: State, move msg: Msg) {
             if is_showing_yaml(s, target, name) {
                 let lines: Vec<str> = []
                 for line in text.lines() {
-                    lines.push(line.clone())
+                    lines.push(clean(line))
                 }
                 s.yaml_lines = move lines
+                look_again(mut s)
             }
         }
         .Described { target, name, text } => {
-            if s.description.is_of(target, name) { s.description.take(text) }
+            if s.description.is_of(target, name) {
+                s.description.take(text)
+                look_again(mut s)
+            }
         }
         .DescribeFailed { target, name, error } => {
             if s.description.is_of(target, name) { s.description.error = error.clone() }
@@ -396,12 +463,41 @@ pub fn apply(mut s: State, move msg: Msg) {
         }
         .Done { note } => {
             s.unfinished = std.u64.saturating_sub(s.unfinished, 1)
+            let _ = hear_saved(mut s, "")
             s.notice = .Success { text: note.clone() }
         }
+        .RolloutBegan { place, workload, name, before, note } => {
+            s.unfinished = std.u64.saturating_sub(s.unfinished, 1)
+            let _ = hear_saved(mut s, "")
+            begin_rollout(mut s, Rollout {
+                rollout: s.next_rollout,
+                place: place.clone(),
+                workload,
+                name: name.clone(),
+                words: note.clone(),
+                before,
+                progress: .None,
+                error: "",
+            })
+        }
+        .Progressed { rollout, progress } => hear_progress(mut s, rollout, .Some(progress), ""),
+        .ProgressFailed { rollout, error } => hear_progress(mut s, rollout, .None, error),
+        .Past { place, workload, name, past } => {
+            if s.history.is_of(place, workload, name) { s.history.take(past) }
+            learn_images(mut s, place, workload, name, .Some(past.clone()), "")
+        }
+        .PastFailed { place, workload, name, error } => {
+            if s.history.is_of(place, workload, name) { s.history.error = error.clone() }
+            learn_images(mut s, place, workload, name, .None, error)
+        }
+        .Tried { place, workload, name, container, image, trial } => hear_trial(mut s, place, workload, name, container, image, trial),
         .ChangeFailed { error } => {
             s.unfinished = std.u64.saturating_sub(s.unfinished, 1)
-            s.notice = .Problem { text: error.clone() }
+            if !hear_saved(mut s, error) { s.notice = .Problem { text: error.clone() } }
         }
+        .Editable { target, name, text } => hear_manifest(mut s, target, name, text, ""),
+        .NotEditable { target, name, error } => hear_manifest(mut s, target, name, "", error),
+        .EditTried { attempt, outcome } => hear_edit(mut s, attempt, outcome),
         .Failed { error } => s.notice = .Problem { text: error.clone() },
         .LogLines { session, lines } => {
             if s.log.name is .Some(_) && session == s.log.session { s.log.add(lines) }

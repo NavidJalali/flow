@@ -1,0 +1,85 @@
+namespace flow
+
+priv const SELECTOR: str = "{\"matchLabels\":{\"app\":\"api\"}}"
+
+priv const SETS: str = "ReplicaSet\tapi-old\tapi\t14\t\t\t \nReplicaSet\tapi-new\tapi\t15\t\t\t \nReplicaSet\tx-1\tx\t99\t\t\t \n"
+
+/// `counts` are those from the generation to the available pods.
+priv fn rollout_told(workload: Workload, counts: str, rest: str, members: str) -> str fails { std.Malformed } {
+    let status = read_status("${counts.replace(" ", "\t")}\t$rest\t$SELECTOR")?
+    let p = progress_of(status, workload, id.ObjectName.parse("api")?, members)
+    let stage = match p.stage {
+        .Rolling => "rolling",
+        .Stalled => "stalled",
+        .Paused => "paused",
+        .OnDelete => "on delete",
+        .Finished => "finished",
+    }
+    let version = match p.revision {
+        .Some(found) => " at ${found.as_str()}",
+        .None => "",
+    }
+    "$stage ${p.ready}/${p.wanted} failing ${p.failing}$version"
+}
+
+test "only pods of the new version count" {
+    let pods = "Pod\ta\tapi-old\t\t\tTrue\t \nPod\tb\tapi-old\t\t\tFalse\tCrashLoopBackOff \nPod\tc\tapi-new\t\t\tTrue\t \nPod\td\tapi-new\t\t\tFalse\t ImagePullBackOff\n"
+    assert rollout_told(.Deployment, "2 2 3 4 2 2", "\tRollingUpdate\t\tReplicaSetUpdated\t", "$SETS$pods")? == "rolling 1/3 failing 1 at 15"
+}
+
+test "a change that was not noticed yet is never finished" {
+    let pods = "Pod\ta\tapi-new\t\t\tTrue\t \n"
+    assert rollout_told(.Deployment, "3 2 1 1 1 1", "\t\t\t\t", "$SETS$pods")? == "rolling 0/1 failing 0"
+    assert rollout_told(.Deployment, "3 3 1 1 1 1", "\t\t\t\t", "$SETS$pods")? == "finished 1/1 failing 0 at 15"
+}
+
+test "old pods that are still there keep it going" {
+    assert rollout_told(.Deployment, "3 3 1 2 1 1", "\t\t\t\t", SETS)? == "rolling 0/1 failing 0 at 15"
+}
+
+test "says why it does not go on" {
+    assert rollout_told(.Deployment, "3 3 2 3 1 2", "\t\t\tProgressDeadlineExceeded\t", SETS)?.starts_with("stalled")
+    assert rollout_told(.Deployment, "3 3 2 3 1 2", "\t\ttrue\t\t", SETS)?.starts_with("paused")
+    assert rollout_told(.StatefulSet, "3 3 2 2 0 2", "\tOnDelete\t\t\tapi-b", "")?.starts_with("on delete")
+}
+
+test "a stateful set goes by its revision, and may hold pods back" {
+    let pods = "Pod\tapi-0\tapi\t\tapi-a\tTrue\t \nPod\tapi-1\tapi\t\tapi-b\tTrue\t \n"
+    assert rollout_told(.StatefulSet, "3 3 2 2 1 2", "\tRollingUpdate\t\t\tapi-b", pods)? == "rolling 1/2 failing 0"
+    assert rollout_told(.StatefulSet, "3 3 2 2 1 2", "1\tRollingUpdate\t\t\tapi-b", pods)? == "finished 1/1 failing 0"
+}
+
+test "scaling to zero finishes, as Kubernetes leaves out counts that are zero" {
+    assert rollout_told(.Deployment, "3\t3\t0\t\t\t", "\t\t\t\t", SETS)? == "finished 0/0 failing 0 at 15"
+}
+
+test "what kubectl prints without a selector or in part is refused" {
+    assert (try read_status("")).is_err()
+    assert (try read_status("1\t1\t1\t1\t1\t1\t\t\t\t\t\t{}")).is_err()
+}
+
+test "follows a rollout to its end, then asks nothing more" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let requests = std.sync.Channel.new<RolloutRequest>(0)
+        defer std.sync.Channel.release(requests)
+        let results = std.sync.Channel.new<Msg>(8)
+        defer std.sync.Channel.release(results)
+        let rollout = id.RolloutId.first()
+        let _ = requests.send(.Follow { rollout, place: demo("shop")?, workload: .Deployment, name: id.ObjectName.parse("api")? })
+        scope {
+            let follower = fork { follow_rollouts(fake(), requests, results, waker) }
+            let finished = match results.recv_timeout(10_000_000_000) {
+                .Ok(.Progressed { rollout: about, progress }) => about == rollout && progress.stage == Stage.Finished && progress.ready == 3,
+                _ => false,
+            }
+            let quiet = results.recv_timeout(2_500_000_000) is .Err(.Timeout)
+            std.sync.Channel.close(requests)
+            let _ = follower.join()
+            assert finished
+            assert quiet
+        }
+    }
+}

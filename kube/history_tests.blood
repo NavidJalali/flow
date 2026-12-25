@@ -1,0 +1,98 @@
+namespace flow
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+priv fn template(containers: str) -> Vec<Setting> fails { std.json.Bad } {
+    settings_of(json("{\"spec\":{\"containers\":$containers}}")?)
+}
+
+priv fn changes_told(changes: Vec<Change>) -> str {
+    let out: Vec<str> = []
+    for each in changes {
+        out.push("${each.path}: ${each.before ?? "∅"} → ${each.after ?? "∅"}")
+    }
+    std.text.join(out, "; ")
+}
+
+priv fn revision(raw: str) -> id.Revision fails { std.Malformed } { id.Revision.parse(raw)? }
+
+test "a rollback names one exact revision, never 0, which means the last one" {
+    let name = id.ObjectName.parse("api")?
+    assert joined(roll_back_args(shop()?, .Deployment, name, revision("13")?)) == "--context c1 --request-timeout=15s -n shop rollout undo deployments/api --to-revision=13"
+    for bad in ["0", "", "-1", "1x", "9999999999999999999"] {
+        assert (try id.Revision.parse(bad)).is_err()
+    }
+}
+
+test "an image change comes first, and the order of a list does not matter" {
+    let before = template(r#"[{"name":"app","image":"a:1","env":[{"name":"A","value":"1"},{"name":"B","value":"2"}]}]"#)?
+    let after = template(r#"[{"name":"app","env":[{"name":"C","value":"3"},{"name":"B","value":"2"},{"name":"A","value":"9"}],"image":"a:2"}]"#)?
+    assert changes_told(changes_between(before, after)) == "app › image: a:1 → a:2; app › env › C: ∅ → 3; app › env › A: 1 → 9"
+    assert changes_told(changes_between(before, before)) == ""
+}
+
+test "mounts of one volume are told apart, and words of a command stay together" {
+    let before = template(r#"[{"name":"app","args":["a"],"volumeMounts":[{"name":"d","mountPath":"/a"},{"name":"d","mountPath":"/b"}]}]"#)?
+    let after = template(r#"[{"name":"app","args":["a","b"],"volumeMounts":[{"name":"d","mountPath":"/a"},{"name":"d","mountPath":"/b","readOnly":true}]}]"#)?
+    assert changes_told(changes_between(before, after)) == "app › args: [\"a\"] → [\"a\",\"b\"]; app › volumeMounts › /b › readOnly: ∅ → true"
+}
+
+test "says in a few words what a version changed" {
+    let one = Change { path: "app › image", before: .None, after: .None }
+    let restart = Change { path: RESTARTED_AT, before: .None, after: .None }
+    let changes: Vec<Change> = []
+    assert summary_of(changes) == "no changes"
+    changes.push(move restart)
+    assert summary_of(changes) == "restarted"
+    changes.push(one.clone())
+    assert summary_of(changes) == "image"
+    changes.push(move one)
+    assert summary_of(changes) == "image +1"
+}
+
+test "knows the tools that put their own version back" {
+    assert keeper_of(json(r#"{"metadata":{"labels":{"argocd.argoproj.io/instance":"x"}}}"#)?) == Option<str>.Some("Argo CD")
+    assert keeper_of(json(r#"{"metadata":{"labels":{"kustomize.toolkit.fluxcd.io/name":"x"}}}"#)?) == Option<str>.Some("Flux")
+    assert keeper_of(json(r#"{"metadata":{"labels":{"app.kubernetes.io/managed-by":"Helm"}}}"#)?) == Option<str>.Some("Helm")
+    assert keeper_of(json(r#"{"metadata":{"labels":{"app.kubernetes.io/managed-by":"me"}}}"#)?) is .None
+    assert keeper_of(json("{}")?) is .None
+}
+
+test "reads the versions of a deployment, newest first, without those of another" {
+    provide { std.sys.Host } {
+        let past = read_past(fake(), demo("shop")?, .Deployment, id.ObjectName.parse("api")?)?
+        let seen: Vec<str> = []
+        for each in past.versions {
+            seen.push("${each.revision.as_str()} ${each.summary} ${each.images[0]}")
+        }
+        assert std.text.join(seen, "; ") == "14 image +2 example/api:1.9.0; 13 restarted example/api:1.8.2; 12 image example/api:1.8.2; 11 oldest kept example/api:1.8.1"
+        assert past.keeper == Option<str>.Some("Argo CD")
+        assert changes_told(past.versions[1].changes).starts_with("app › image: example/api:1.9.0 → example/api:1.8.2; app › env › LOG_LEVEL: debug → info")
+        assert changes_told(past.versions[0].changes).starts_with("app › image: example/api:1.8.2 → example/api:1.9.0")
+        assert past.versions[0].made is .Some(_)
+    }
+}
+
+test "reads the versions of a stateful set" {
+    provide { std.sys.Host } {
+        let past = read_past(fake(), demo("shop")?, .StatefulSet, id.ObjectName.parse("worker")?)?
+        assert past.versions.len() == 2 && past.keeper is .None
+        assert changes_told(past.versions[1].changes) == "worker › image: example/worker:2 → example/worker:1"
+    }
+}
+
+test "rolls back, and tells apart done, nothing to do, and refused" {
+    provide { std.sys.Host } {
+        let api = id.ObjectName.parse("api")?
+        let from: Option<id.Revision> = .Some(revision("14")?)
+        assert answer(.RollBack { place: demo("shop")?, workload: .Deployment, name: api.clone(), from, to: revision("13")? }) == "began: Rolling api back to 13"
+        assert answer(.RollBack { place: demo("shop")?, workload: .Deployment, name: api.clone(), from, to: revision("14")? }) == "done: api is at that version already"
+        assert answer(.RollBack { place: demo("shop")?, workload: .Deployment, name: api.clone(), from, to: revision("99")? }) == "change-failed: error: unable to find specified revision 99 in history"
+        assert answer(.Past { place: demo("shop")?, workload: .Deployment, name: api }) == "past api 4"
+        assert answer(.Past { place: demo("shop")?, workload: .Deployment, name: id.ObjectName.parse("gone")? }).starts_with("past-failed gone: ")
+    }
+}
+
+test "a rollback is still made when flow quits right after it is confirmed" {
+    assert changes_cluster(.RollBack { place: shop()?, workload: .Deployment, name: id.ObjectName.parse("api")?, from: .None, to: revision("1")? })
+}

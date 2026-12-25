@@ -1,0 +1,136 @@
+namespace flow
+
+/// A manifest of 40 lines, with `needle` in lines 3, 20 and 35.
+priv fn long_manifest() -> str {
+    let out = ""
+    for i in 0..40u64 {
+        out.push(if i == 3 || i == 20 || i == 35 { "  key$i: a Needle\n" } else { "  key$i: hay\n" })
+    }
+    out
+}
+
+priv fn reading_yaml(text: str) -> State fails { std.Malformed } {
+    let s = showing('1', PODS)?
+    let _ = on_key(mut s, 'y', 0)
+    yaml_arrives(mut s, text)?
+    let _ = drawn(mut s, 80, 16)
+    s
+}
+
+test "finds whatever the case, and never past the end" {
+    assert find_word("a Needle", "nEED", 0) == Option<u64>.Some(2)
+    assert find_word("aXaX", "ax", 1) == Option<u64>.Some(2)
+    assert find_word("ab", "abc", 0) is .None && find_word("ab", "", 0) is .None && find_word("ab", "a", 9) is .None
+}
+
+test "typing goes to the first match, and n and N go round" {
+    let s = reading_yaml(long_manifest())?
+    let _ = press(mut s, '/')
+    type_text(mut s, "needle")
+    let app = drawn(mut s, 80, 16)
+    assert s.mode == Mode.Find && app.contains("/needle█") && app.contains("1 of 3 lines") && app.contains("key0:")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, 'n')
+    let app = drawn(mut s, 80, 16)
+    // What is around it stays.
+    assert app.contains("key20: a Needle") && app.contains("key19: hay") && app.contains("2 of 3") && app.contains("n/N")
+    let _ = press(mut s, 'n')
+    let _ = press(mut s, 'n')
+    assert drawn(mut s, 80, 16).contains("key3: a Needle")
+    let _ = press(mut s, 'N')
+    assert drawn(mut s, 80, 16).contains("key35: a Needle")
+}
+
+test "looks first from where the reader is" {
+    let s = reading_yaml(long_manifest())?
+    let _ = press(mut s, terminal.KEY_PAGE_DOWN)
+    let _ = press(mut s, '/')
+    type_text(mut s, "needle")
+    assert s.finder.line() == Option<u64>.Some(20)
+}
+
+test "esc takes back the search first, and only then leaves" {
+    let s = reading_yaml(long_manifest())?
+    let _ = press(mut s, '/')
+    type_text(mut s, "key35")
+    assert s.yaml_top > 0
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.Yaml && s.yaml_top == 0 && s.finder.text.is_empty()
+    let _ = press(mut s, '/')
+    type_text(mut s, "key35")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.Yaml && s.yaml_top > 0 && s.finder.text.is_empty()
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.List
+}
+
+test "says when there is no match, and keys typed there are text" {
+    let s = reading_yaml(long_manifest())?
+    let _ = press(mut s, '/')
+    type_text(mut s, "qn")
+    assert drawn(mut s, 80, 16).contains("not found") && s.mode == Mode.Find
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, 'n')
+    assert s.mode == Mode.Yaml && s.yaml_top == 0
+    let _ = press(mut s, '/')
+    on_paste(mut s, "key7\n")
+    assert s.finder.text == "key7" && s.mode == Mode.Find
+}
+
+test "a match past the edge of a cut line is brought into view" {
+    let s = reading_yaml("a: 1\nlong: ${"é".repeat(200)}Needle\n")?
+    assert !drawn(mut s, 60, 16).contains("Needle")
+    let _ = press(mut s, '/')
+    type_text(mut s, "needle")
+    assert drawn(mut s, 60, 16).contains("Needle")
+}
+
+test "a description is searched too, also when it arrives later" {
+    let s = describing()?
+    let _ = press(mut s, '/')
+    type_text(mut s, "back-off")
+    description_arrives(mut s, "api-1", BROKEN)?
+    let app = drawn(mut s, 80, 9)
+    assert app.contains("Back-off") && app.contains("1 of 1 line")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    // Its own keys go on working.
+    let _ = press(mut s, 'g')
+    assert drawn(mut s, 80, 9).contains("Name:")
+    let _ = press(mut s, 'n')
+    assert drawn(mut s, 80, 9).contains("Back-off")
+}
+
+test "a match split over two rows keeps every letter" {
+    for width in [10u16, 14u16, 24u16, 40u16] {
+        let s = describing()?
+        description_arrives(mut s, "api-1", BROKEN)?
+        let plain = drawn(mut s, width, 200)
+        let _ = press(mut s, '/')
+        type_text(mut s, "restarting failed container")
+        let _ = press(mut s, terminal.KEY_ENTER)
+        let marked = drawn(mut s, width, 200)
+        for y in 2..190u64 {
+            assert plain.row(y) == marked.row(y)
+        }
+    }
+}
+
+test "a search does not follow to another object" {
+    let s = reading_yaml(long_manifest())?
+    let _ = press(mut s, '/')
+    type_text(mut s, "needle")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, 'q')
+    let _ = press(mut s, 'D')
+    assert s.mode == Mode.Describe && s.finder.text.is_empty()
+}
+
+test "a search fits any size and any text" {
+    let s = reading_yaml("k: 日本語 needle 🎉\u{1b}]0;pwned\u{7}\nneedle: é\n\n")?
+    let _ = press(mut s, '/')
+    type_text(mut s, "needle")
+    for size in [(140u16, 30u16), (12u16, 8u16), (3u16, 3u16), (1u16, 1u16)] {
+        assert !drawn(mut s, size.0, size.1).ansi_str().contains("\u{1b}]0;pwned")
+    }
+}

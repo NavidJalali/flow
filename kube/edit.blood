@@ -1,0 +1,228 @@
+/// Changing an object by its manifest: trying the edited one on the cluster,
+/// comparing the outcome with what is there now, and then saving exactly that.
+namespace flow
+
+/// An edited manifest that the cluster accepts.
+pub struct Draft {
+    /// What it was made from. Only its version number may be newer than that.
+    base: str
+    text: str
+    changes: Vec<Change>
+    keeper: Option<str>
+    /// The version of a workload that going back to undoes all of it, if any.
+    before: Option<id.Revision>
+}
+
+pub enum EditOutcome {
+    Accepted { draft: Draft }
+    Refused { error: str }
+    /// Someone else changed the object in the meantime, into this.
+    Overtaken { fresh: str }
+}
+
+/// What each manifest says of itself changes by itself.
+priv fn is_volatile(key: str) -> bool {
+    key == "resourceVersion" || key == "generation" || key == "managedFields" || key == "creationTimestamp" || key == "uid"
+}
+
+pub fn replace_args(place: Place) -> Vec<str> { place_args(place, ["replace", "-f", "-", "-o", "name"]) }
+pub fn try_replace_args(place: Place) -> Vec<str> { place_args(place, ["replace", "-f", "-", "--dry-run=server", "-o", "json"]) }
+
+pub fn json_args(target: Target, name: id.ObjectName) -> Vec<str> {
+    place_args(target.place, ["get", target.resource.kubectl(), name.as_str(), "-o", "json"])
+}
+
+/// The line of a manifest's `metadata` that holds its version.
+priv fn version_line(lines: Vec<str>) -> Option<u64> {
+    let inside = false
+    for i in 0..lines.len() {
+        if lines[i].is_empty() || lines[i].starts_with("#") { continue }
+        if lines[i].byte(0) != ' ' { inside = lines[i].starts_with("metadata:") }
+        if inside && lines[i].starts_with("  resourceVersion:") { return .Some(i) }
+    }
+    .None
+}
+
+/// `text` as an edit of what `fresh` is, if it still names a version at all.
+/// Without one the cluster would overwrite whatever is there.
+priv fn moved_onto(text: str, fresh: str) -> Option<str> {
+    let lines = text.lines()
+    let from = fresh.lines()
+    let at = match version_line(lines) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let newer = match version_line(from) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    lines[at] = from[newer].clone()
+    .Some("${std.text.join(lines, "\n")}\n")
+}
+
+/// The parts of a manifest that someone has to change for them to differ.
+priv fn meant(text: str) -> str {
+    let out: Vec<str> = []
+    let section = ""
+    for line in text.lines() {
+        if !line.is_empty() && line.byte(0) != ' ' { section = line.clone() }
+        if section.starts_with("status:") { continue }
+        if section.starts_with("metadata:") && (line.starts_with("  resourceVersion:") || line.starts_with("  generation:")) { continue }
+        out.push(line.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+/// Where `a` and `b` start to differ, and how much of each does, in lines.
+pub fn differing(a: Vec<str>, b: Vec<str>) -> (u64, u64, u64) {
+    let shorter = std.num.min(a.len(), b.len())
+    let start: u64 = 0
+    while start < shorter && a[start] == b[start] { start += 1 }
+    let end: u64 = 0
+    while end < shorter - start && a[a.len() - 1 - end] == b[b.len() - 1 - end] { end += 1 }
+    (start, a.len() - end - start, b.len() - end - start)
+}
+
+/// The new version to edit, with what the user had written kept above it.
+pub fn overtaken_text(base: str, text: str, fresh: str) -> str {
+    let mine = text.lines()
+    let (start, _, count) = differing(base.lines(), mine)
+    let out = "# Someone changed this while you were editing. Below is the new version.\n# Yours had, from line ${start + 1}:\n#\n"
+    for i in start..start + count {
+        out.push("# ${mine[i]}\n")
+    }
+    out.push("#\n")
+    out.push(fresh)
+    out
+}
+
+/// Settings outside the pod template of a workload, and those inside it.
+priv fn object_settings(root: std.json.Value, workload: Option<Workload>) -> (Vec<Setting>, Vec<Setting>) {
+    let outside: Vec<Setting> = []
+    let inside: Vec<Setting> = []
+    if root is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            if key == "status" { continue }
+            if key == "metadata" || (key == "spec" && workload is .Some(_)) {
+                if values[i] is .Object { keys: names, values: parts } {
+                    for j in 0..names.len() {
+                        if key == "metadata" && is_volatile(names[j]) { continue }
+                        if key == "spec" && names[j] == "template" { continue }
+                        flatten(parts[j], under(key, names[j]), "", mut outside)
+                    }
+                }
+            } else {
+                flatten(values[i], key, "", mut outside)
+            }
+        }
+    }
+    if workload is .Some(_) { inside = template_settings(root, .Deployment) }
+    (outside, inside)
+}
+
+/// Whether both are of the very same object. A manifest can name another one.
+priv fn is_same_object(a: std.json.Value, b: std.json.Value) -> bool {
+    let uid = text_in(a, ["metadata", "uid"])
+    uid is .Some(_) && uid == text_in(b, ["metadata", "uid"]) && text_in(a, ["kind"]) == text_in(b, ["kind"])
+        && text_in(a, ["metadata", "name"]) == text_in(b, ["metadata", "name"])
+}
+
+/// Runs kubectl with `text` as its input. Manifests can hold secrets, so they
+/// are not left in a file for it. A refusal can take several lines.
+priv fn feed_kubectl(kubectl: Kubectl, args: Vec<str>, text: str) -> str needs { std.sys.Process, std.sys.Clock } fails { KubectlError } {
+    let command = std.sys.command(kubectl.program)
+    command.args = args.clone()
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { .. } => fail KubectlError { message: "${kubectl.program}: could not be run" },
+    }
+    let started = std.time.Timer.start()
+    // If it ended without reading, what it says about that matters more.
+    child.write_all(std.bytes.of_str(text)) catch { std.sys.IoError { .. } => {} }
+    child.close_stdin()
+    let printed = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        if started.elapsed_ns() > CALL_LIMIT_NS {
+            child.abort()
+            fail KubectlError { message: "${kubectl.program}: timed out" }
+        }
+        let (ended, _) = read_some(mut child, mut chunk)
+        printed.push_bytes(chunk.view_of())
+        if ended { break }
+    }
+    let output = try { child.close()? } catch {
+        std.sys.IoError { .. } => fail KubectlError { message: "${kubectl.program} failed" },
+    }
+    if output.status is .Code(0) { return std.text.from_utf8_lossy(printed.view_of()) }
+    let said = output.stderr.trim()
+    fail KubectlError { message: if said.is_empty() { "${kubectl.program} failed" } else { said } }
+}
+
+priv fn try_draft(kubectl: Kubectl, target: Target, name: id.ObjectName, base: str, text: str) -> EditOutcome needs { std.sys.Process, std.sys.Clock } fails { KubectlError } {
+    let now = json_of(capture(kubectl, json_args(target, name))?)?
+    let from = base.clone()
+    let mine = text.clone()
+    let version = text_in(now, ["metadata", "resourceVersion"]) ?? ""
+    let lines = base.lines()
+    let is_current = match version_line(lines) {
+        .Some(at) => lines[at].contains("\"$version\""),
+        .None => false,
+    }
+    if !is_current {
+        from = capture(kubectl, yaml_args(target, name))?
+        if meant(from) != meant(base) { return .Overtaken { fresh: from } }
+    }
+    match moved_onto(mine, from) {
+        .Some(moved) => mine = moved.clone(),
+        .None => return .Refused { error: "Leave metadata.resourceVersion in: it keeps you from overwriting someone else's change." },
+    }
+    let then = json_of(feed_kubectl(kubectl, try_replace_args(target.place), mine)?)?
+    if !is_same_object(now, then) { return .Refused { error: "This is no longer ${name.as_str()}. Its kind, name and uid have to stay, and nothing can be added." } }
+    let workload = target.resource.workload()
+    let (outside, inside) = object_settings(now, workload)
+    let (outside_then, inside_then) = object_settings(then, workload)
+    let changes = changes_between(inside, inside_then)
+    let others = changes_between(outside, outside_then)
+    // Going back to a version brings back the pod template, and nothing else.
+    let before = if others.is_empty() && !changes.is_empty() { revision_in(now, .Deployment) } else { Option<id.Revision>.None }
+    for each in others {
+        changes.push(each.clone())
+    }
+    .Accepted { draft: Draft { base: from, text: mine, changes, keeper: keeper_of(now), before } }
+}
+
+priv fn try_edit(kubectl: Kubectl, target: Target, name: id.ObjectName, attempt: u64, base: str, text: str) -> Msg needs { std.sys.Process, std.sys.Clock } {
+    let outcome = try { try_draft(kubectl, target, name, base, text)? } catch {
+        KubectlError { message } => EditOutcome.Refused { error: message },
+    }
+    .EditTried { attempt, outcome }
+}
+
+priv fn manifest_to_edit(kubectl: Kubectl, target: Target, name: id.ObjectName) -> Msg needs { std.sys.Process } {
+    try { Msg.Editable { target: target.clone(), name: name.clone(), text: capture(kubectl, yaml_args(target, name))? } } catch {
+        KubectlError { message } => .NotEditable { target: target.clone(), name: name.clone(), error: message },
+    }
+}
+
+priv fn save_edit(kubectl: Kubectl, target: Target, name: id.ObjectName, text: str, before: Option<id.Revision>) -> Msg needs { std.sys.Process, std.sys.Clock } {
+    try {
+        let _ = feed_kubectl(kubectl, replace_args(target.place), text)?
+        match target.resource.workload() {
+            .Some(workload) => Msg.RolloutBegan { place: target.place.clone(), workload, name: name.clone(), before, note: "Saved ${name.as_str()}" },
+            .None => .Done { note: "Saved ${name.as_str()}" },
+        }
+    } catch {
+        KubectlError { message } => .ChangeFailed { error: message },
+    }
+}
+
+/// What the cluster says when it was changed since the manifest was read.
+pub fn is_conflict(error: str) -> bool { error.contains("the object has been modified") }

@@ -360,12 +360,12 @@ test "narrow terminals give up the app before the restarts, never the health" {
     assert app.contains("APP")
 }
 
-test "wide terminals show the details of the selected item, until i hides them" {
+test "wide terminals show the details of the selected item, until I hides them" {
     let s = showing('1', PODS)?
     let app = drawn(mut s, 140, 34)
     assert app.contains("tier=web") && app.contains("Actions")
     assert !app.contains("Details") && !app.contains("│") && !app.contains("╭")
-    let _ = on_key(mut s, 'i', 0)
+    let _ = on_key(mut s, 'I', 0)
     let app = drawn(mut s, 140, 24)
     assert !app.contains("tier=web") && !app.contains("Actions")
 }

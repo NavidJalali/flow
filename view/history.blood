@@ -1,0 +1,173 @@
+/// Draws the versions of a workload with what each would change, and the line
+/// that follows a rollout.
+namespace flow
+
+/// Rows around the versions and changes: header, titles, the heading of the
+/// changes, status and hints.
+const HISTORY_CHROME_ROWS: u64 = 5
+const REVISION_WIDTH: u64 = 9
+const MADE_WIDTH: u64 = 8
+const SUMMARY_WIDTH: u64 = 24
+/// A longer value, such as a whole script, is cut to this many rows.
+const MAX_VALUE_ROWS: u64 = 8
+
+priv fn add_side(mut rows: Vec<ChangeRow>, path: str, value: Option<str>, added: bool, width: u64) {
+    if value is .Some(found) {
+        let across = std.num.max(std.u64.saturating_sub(width, 2), 1)
+        let text = clean("$path: ${found.replace("\n", "⏎")}")
+        let pieces = pieces_of(ui.tokens.fit(text, across * MAX_VALUE_ROWS, .Middle), across)
+        for i in 0..pieces.len() {
+            let mark = if i > 0 { "  " } else if added { "+ " } else { "- " }
+            rows.push(ChangeRow { text: "$mark${pieces[i]}", added })
+        }
+    }
+}
+
+/// The most lines of a text, such as a file in a config map, that are shown.
+const MAX_CHANGED_LINES: u64 = 200
+
+/// A text of many lines is shown by the lines that differ.
+priv fn add_change(mut rows: Vec<ChangeRow>, change: Change, width: u64) {
+    if change.before is .Some(before) {
+        if change.after is .Some(after) {
+            if before.contains("\n") || after.contains("\n") {
+                let old = before.split("\n")
+                let new = after.split("\n")
+                let (start, gone, come) = differing(old, new)
+                for i in start..start + std.num.min(gone, MAX_CHANGED_LINES) {
+                    add_side(mut rows, "${change.path}:${i + 1}", .Some(old[i].clone()), false, width)
+                }
+                for i in start..start + std.num.min(come, MAX_CHANGED_LINES) {
+                    add_side(mut rows, "${change.path}:${i + 1}", .Some(new[i].clone()), true, width)
+                }
+                if gone > MAX_CHANGED_LINES || come > MAX_CHANGED_LINES { rows.push(ChangeRow { text: "  … more lines not shown", added: true }) }
+                return
+            }
+        }
+    }
+    add_side(mut rows, change.path, change.before, false, width)
+    add_side(mut rows, change.path, change.after, true, width)
+}
+
+/// How many of `height` rows the versions take; the changes have the rest.
+priv fn version_rows(h: History, height: u64) -> u64 {
+    std.num.min(h.past.versions.len(), std.num.max(height / 2, 1))
+}
+
+/// Wraps the changes if they or the width changed, and keeps the scroll in range.
+pub fn History.settle(mut h: History, width: u64, height: u64) {
+    if h.width != width {
+        h.rows.clear()
+        if h.cursor < h.past.versions.len() {
+            for change in h.past.versions[h.cursor].changes {
+                add_change(mut h.rows, change, width)
+            }
+        }
+        h.width = width
+    }
+    h.top = std.num.min(h.top, std.u64.saturating_sub(h.rows.len(), std.u64.saturating_sub(height, version_rows(h, height))))
+}
+
+priv fn draw_version(version: Version, in_use: bool, selected: bool, width: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let background = if selected { th.selected } else { tui.Color {} }
+    let room = std.u64.saturating_sub(width, REVISION_WIDTH + MADE_WIDTH + SUMMARY_WIDTH + 6)
+    let made = match version.made {
+        .Some(age) => age.show(),
+        .None => "–",
+    }
+    v.row(width: .Fill, height: .fixed(1), gap: 1, background: background) { v =>
+        let marker = if selected && in_use { "▌●" } else if selected { "▌ " } else if in_use { " ●" } else { "  " }
+        v.text(marker, tui.TextOptions { foreground: th.accent.foreground, background, width: .fixed(2) })
+        v.text(version.revision.as_str(), tui.TextOptions { foreground: th.title.foreground, background, bold: selected, width: .fixed(REVISION_WIDTH.to_u16()) })
+        v.text(made, tui.TextOptions { foreground: th.quiet.foreground, background, width: .fixed(MADE_WIDTH.to_u16()) })
+        v.text(ui.tokens.fit(clean(version.summary), SUMMARY_WIDTH, .Middle), tui.TextOptions { foreground: th.link.foreground, background, width: .fixed(SUMMARY_WIDTH.to_u16()) })
+        v.text(ui.tokens.fit(clean(std.text.join(version.images, ", ")), room, .Left), tui.TextOptions { foreground: th.text.foreground, background })
+    }
+}
+
+/// Says what the changes below are.
+priv fn changes_title(h: History) -> str {
+    if h.cursor >= h.past.versions.len() { return "" }
+    let shown = h.past.versions[h.cursor].revision.as_str()
+    if h.cursor > 0 { return "Going back from ${h.past.versions[0].revision.as_str()} to $shown changes" }
+    if h.past.versions.len() == 1 { "$shown is in use, and no other version was kept" } else { "$shown is in use. It changed" }
+}
+
+priv fn draw_history(h: History, width: u64, height: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+        v.text("  ", width: .fixed(2))
+        v.text("REVISION", tui.TextOptions { foreground: th.quiet.foreground, bold: true, width: .fixed(REVISION_WIDTH.to_u16()) })
+        v.text("MADE", tui.TextOptions { foreground: th.quiet.foreground, bold: true, width: .fixed(MADE_WIDTH.to_u16()) })
+        v.text("CHANGED", tui.TextOptions { foreground: th.quiet.foreground, bold: true, width: .fixed(SUMMARY_WIDTH.to_u16()) })
+        v.text("IMAGES", tui.TextOptions { foreground: th.quiet.foreground, bold: true })
+    }
+    v.col(width: .Fill, height: .Fill) { v =>
+        if !h.error.is_empty() {
+            v.text_untrusted("  Could not read its history: ${h.error}", pen(th.danger))
+            return
+        }
+        if !h.loaded {
+            v.text("  Loading...", pen(th.quiet))
+            return
+        }
+        if h.past.versions.is_empty() {
+            v.text("  Kubernetes has kept no versions of this.", pen(th.quiet))
+            return
+        }
+        let count = version_rows(h, height)
+        let first = if h.cursor >= count { h.cursor + 1 - count } else { 0 }
+        for i in first..first + count {
+            draw_version(h.past.versions[i], i == 0, i == h.cursor, width, mut v)
+        }
+        let keeper = match h.past.keeper {
+            .Some(tool) => "managed by $tool",
+            .None => "",
+        }
+        v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { v =>
+            v.text(ui.tokens.fit(changes_title(h), std.u64.saturating_sub(width, text_width(keeper) + 4), .Right), strong(th.accent))
+            v.spacer(.Fill, .fixed(1))
+            if !keeper.is_empty() { v.text(keeper, pen(th.warn)) }
+        }
+        let room = std.u64.saturating_sub(height, count)
+        for i in h.top..h.rows.len() {
+            if i - h.top >= room { break }
+            v.text(" ${h.rows[i].text}", pen(if h.rows[i].added { th.ok } else { th.danger }))
+        }
+    }
+}
+
+/// How the last change is doing, in the status line. What must be seen comes
+/// first, as the end is cut on narrow screens.
+priv fn draw_rollout(r: Rollout, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let name = r.name.as_str()
+    v.row(height: .fixed(1), gap: 2) { v =>
+        if r.progress is .Some(progress) {
+            let count = "${progress.ready}/${progress.wanted}"
+            if progress.stage == Stage.Finished {
+                v.text_untrusted("✔ $name is done, $count ready", pen(th.ok))
+            } else {
+                let part = percent_of(std.num.min(progress.ready, progress.wanted), progress.wanted) ?? 0
+                v.text_untrusted("$name ${bar(part)} $count ready", pen(th.accent))
+                if progress.failing > 0 { v.text("✖ ${progress.failing} failing", pen(th.danger)) }
+                match progress.stage {
+                    .Stalled => v.text("▲ taking too long", pen(th.warn)),
+                    .Paused => v.text("‖ paused", pen(th.warn)),
+                    .OnDelete => v.text("waits for you to delete its pods", pen(th.warn)),
+                    _ => {}
+                }
+            }
+        } else {
+            v.text_untrusted("${r.words}...", pen(th.accent))
+        }
+        if r.before is .Some(_) {
+            v.rich { v =>
+                v.span("u", tui.Style { foreground: th.accent.foreground, bold: true })
+                v.span(" undo", tui.Style { foreground: th.quiet.foreground })
+            }
+        }
+        if !r.error.is_empty() { v.text_untrusted("not refreshed: ${r.error}", pen(th.danger)) }
+    }
+}

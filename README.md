@@ -9,7 +9,9 @@ logins work as they are.
 - Follow logs, with JSON and stack traces made readable
 - See a pod's CPU and memory against its limits (needs a metrics server)
 - Open a shell, forward ports, view YAML, describe
-- Restart, scale and delete
+- See what each version of a workload changed, roll back to one, and undo that
+- Edit anything in your `$EDITOR`, and see what it would change before it is saved
+- Change an image, restart, scale and delete, and watch a rollout until it is done
 
 ## Install
 
@@ -25,7 +27,7 @@ do with the selected item, and `?` for the keys.
 
 ## Develop
 
-flow is written in [Blood](https://github.com/anomalyco/blood).
+flow is written in [Blood](https://github.com/anomalyco/blood) 🩸.
 
 ```sh
 blood build flow.main -o ./flow

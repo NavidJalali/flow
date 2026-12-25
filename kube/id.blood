@@ -129,3 +129,89 @@ pub struct ForwardId { priv value: u64 }
 
 pub fn ForwardId.first() -> ForwardId { ForwardId { value: 1 } }
 pub fn ForwardId.next(f: ForwardId) -> ForwardId { ForwardId { value: f.value + 1 } }
+
+/// The number Kubernetes gave one version of a workload. Rolling back to a
+/// version gives it a new, higher one.
+@derive(std.Eq, Copy)
+pub struct Revision { priv value: u64 }
+
+pub fn Revision.parse(raw: str) -> Revision fails { std.Malformed } {
+    if raw.is_empty() || raw.len() > 18 { fail std.Malformed { at: 0 } }
+    let value: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { fail std.Malformed { at: i } }
+        value = value * 10 + (b - '0').to_u64()
+    }
+    // To kubectl, 0 means whichever came before.
+    if value == 0 { fail std.Malformed { at: 0 } }
+    Revision { value }
+}
+
+pub fn Revision.is_after(r: Revision, other: Revision) -> bool { r.value > other.value }
+pub fn Revision.as_str(r: Revision) -> str { "${r.value}" }
+
+/// Tells rollouts apart, also those of the same workload one after another.
+@derive(std.Eq, Copy)
+pub struct RolloutId { priv value: u64 }
+
+pub fn RolloutId.first() -> RolloutId { RolloutId { value: 1 } }
+pub fn RolloutId.next(r: RolloutId) -> RolloutId { RolloutId { value: r.value + 1 } }
+
+/// A container image: where it is, and which version of it.
+@derive(std.Eq)
+pub struct ImageRef {
+    priv repository: str
+    /// With what comes before it: `:1.2`, `@sha256:...`, both, or nothing.
+    priv version: str
+}
+
+/// `extra` lists what is allowed besides letters and digits.
+priv fn is_made_of(raw: str, extra: str) -> bool {
+    if raw.is_empty() { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        let allowed = plain
+        for j in 0..extra.len() {
+            if b == extra.byte(j) { allowed = true }
+        }
+        if !allowed { return false }
+    }
+    true
+}
+
+pub fn ImageRef.parse(raw: str) -> ImageRef fails { std.Malformed } {
+    // A colon before the last slash is that of a port.
+    let digest_at = raw.find("@") catch { std.NotFound => raw.len() }
+    let version_at = digest_at
+    for i in 0..digest_at {
+        if raw.byte(i) == '/' { version_at = digest_at }
+        if raw.byte(i) == ':' && version_at == digest_at { version_at = i }
+    }
+    let repository = raw[0..version_at].clone()
+    if starts_like_flag(repository) || !is_made_of(repository, "._-/:") { fail std.Malformed { at: 0 } }
+    if version_at < digest_at {
+        let tag = raw[version_at + 1..digest_at].clone()
+        if tag.len() > 128 || !is_made_of(tag, "._-") || tag.starts_with("-") || tag.starts_with(".") { fail std.Malformed { at: version_at } }
+    }
+    if digest_at < raw.len() {
+        let digest = raw[digest_at + 1..].clone()
+        if !digest.contains(":") || !is_made_of(digest, ":+._-") { fail std.Malformed { at: digest_at } }
+    }
+    ImageRef { repository, version: raw[version_at..].clone() }
+}
+
+pub fn ImageRef.as_str(n: ImageRef) -> str { "${n.repository}${n.version}" }
+pub fn ImageRef.repository(n: ImageRef) -> str { n.repository.clone() }
+
+/// The tag, the digest, or both. Empty if the image names neither.
+pub fn ImageRef.version(n: ImageRef) -> str { if n.version.is_empty() { "" } else { n.version[1..].clone() } }
+
+/// Another version of this image, or another image if a whole one is given.
+pub fn ImageRef.changed_to(n: ImageRef, raw: str) -> ImageRef fails { std.Malformed } {
+    if raw.contains("/") { return ImageRef.parse(raw)? }
+    if raw.starts_with("sha256:") { return ImageRef.parse("${n.repository}@$raw")? }
+    if raw.contains(":") && !raw.contains("@") { return ImageRef.parse(raw)? }
+    ImageRef.parse("${n.repository}:$raw")?
+}

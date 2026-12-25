@@ -275,6 +275,8 @@ priv fn go_back(mut s: State) {
         let parent = workload.resource()
         show(mut s, .Of { resource: move parent })
         s.selected = .Some(.Object { name: move left })
+    } else {
+        dismiss_rollout(mut s)
     }
 }
 
@@ -307,7 +309,7 @@ priv fn on_table_key(mut s: State, code: u32) -> bool {
         s.mode = .Search
     } else if code == 'f' || code == 'o' || code == ' ' {
         open_list_menu(mut s, code)
-    } else if code == 'i' {
+    } else if code == 'I' {
         s.details_open = !s.details_open
     } else if code == 'b' {
         group_by_app(mut s)
@@ -327,6 +329,8 @@ priv fn on_list_key(mut s: State, code: u32) -> bool {
         open_palette(mut s)
     } else if code == 'P' {
         open_forwards(mut s)
+    } else if code == 'u' {
+        undo_rollout(mut s)
     } else if page_for(s, code) is .Some(page) {
         go_to(mut s, page.clone())
     } else if !on_table_key(mut s, code) {
@@ -380,10 +384,16 @@ priv fn on_object_key(mut s: State, place: Place, name: id.ObjectName, code: u32
         .Some(found) => found.clone(),
         .None => return,
     }
+    if code == 'i' && target.resource.workload() is .None {
+        s.notice = .Hint { text: "Only workloads have an image to change. I shows or hides the details." }
+        return
+    }
     if code == terminal.KEY_ENTER {
         enter(mut s, place, target.resource, name)
     } else if code == 'y' {
         show_yaml(mut s, move target, name.clone())
+    } else if code == 'e' {
+        ask_edit(mut s, target, name)
     } else if code == 'D' {
         show_description(mut s, move target, name.clone())
     } else if code == 's' && target.resource.is_pods() {
@@ -399,7 +409,11 @@ priv fn on_object_key(mut s: State, place: Place, name: id.ObjectName, code: u32
         confirm(mut s, move delete, "Checking who owns this pod...", false)
         s.outbox.push(.Owner { place: place.clone(), name: name.clone() })
     } else if target.resource.workload() is .Some(workload) {
-        if code == 'r' {
+        if code == 'h' {
+            show_history(mut s, place, workload, name)
+        } else if code == 'i' {
+            open_image(mut s, place, workload, name)
+        } else if code == 'r' {
             let restart: Request = .Restart { place: place.clone(), workload, name: name.clone() }
             confirm(mut s, move restart, "Its pods will be replaced.", true)
         } else if code == 's' {

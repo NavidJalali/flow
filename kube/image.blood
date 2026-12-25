@@ -1,0 +1,73 @@
+/// Changing the image of one container of a workload.
+namespace flow
+
+pub struct ContainerImage {
+    container: id.ContainerName
+    image: id.ImageRef
+    /// Other versions of it that this workload has run, newest first.
+    used: Vec<id.ImageRef>
+}
+
+/// What the cluster said of a change that it was only asked to try.
+pub enum Trial {
+    Accepted
+    /// Something in the cluster cannot tell without making the change.
+    Untried
+    Refused { error: str }
+}
+
+pub fn image_args(place: Place, workload: Workload, name: id.ObjectName, container: id.ContainerName, image: id.ImageRef) -> Vec<str> {
+    place_args(place, ["set", "image", "${workload.kubectl()}/${name.as_str()}", "${container.as_str()}=${image.as_str()}"])
+}
+
+pub fn try_image_args(place: Place, workload: Workload, name: id.ObjectName, container: id.ContainerName, image: id.ImageRef) -> Vec<str> {
+    let args = image_args(place, workload, name, container, image)
+    args.push("--dry-run=server")
+    args
+}
+
+priv fn add_used(mut to: ContainerImage, path: str, snapshots: Vec<Snapshot>) {
+    for snapshot in snapshots {
+        for each in snapshot.settings {
+            if each.path != path { continue }
+            if (try id.ImageRef.parse(each.value)).ok() is .Some(image) {
+                let known = image == to.image || to.used.contains(image)
+                if !known && image.repository() == to.image.repository() { to.used.push(image.clone()) }
+            }
+        }
+    }
+}
+
+/// The containers of a workload, those that run before the others last.
+priv fn read_images(root: std.json.Value, snapshots: Vec<Snapshot>) -> Vec<ContainerImage> {
+    let out: Vec<ContainerImage> = []
+    let early: Vec<ContainerImage> = []
+    for each in template_settings(root, .Deployment) {
+        let parts = each.path.split(" › ")
+        let at = parts.len() - 1
+        if parts[at] != "image" || at == 0 || at > 2 { continue }
+        if at == 2 && parts[0] != "initContainers" { continue }
+        try {
+            let found = ContainerImage { container: id.ContainerName.parse(parts[at - 1])?, image: id.ImageRef.parse(each.value)?, used: [] }
+            add_used(mut found, each.path, snapshots)
+            if at == 2 { early.push(move found) } else { out.push(move found) }
+        } catch {
+            // One that kubectl could not be told about is not offered.
+            std.Malformed { .. } => continue,
+        }
+    }
+    for each in early {
+        out.push(each.clone())
+    }
+    out
+}
+
+priv fn try_image(kubectl: Kubectl, move place: Place, workload: Workload, move name: id.ObjectName, move container: id.ContainerName, move image: id.ImageRef) -> Msg needs { std.sys.Process } {
+    let trial = try {
+        let _ = capture(kubectl, try_image_args(place, workload, name, container, image))?
+        Trial.Accepted
+    } catch {
+        KubectlError { message } => if message.contains("does not support dry run") { .Untried } else { .Refused { error: message } },
+    }
+    .Tried { place, workload, name, container, image, trial }
+}

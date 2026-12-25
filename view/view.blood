@@ -41,6 +41,12 @@ priv fn trail(s: State) -> str {
     if base_mode(s) == Mode.Describe {
         if s.description.name is .Some(name) { path.push(" › ${name.as_str()} › Describe") }
     }
+    if base_mode(s) == Mode.History {
+        if s.history.name is .Some(name) { path.push(" › ${name.as_str()} › History") }
+    }
+    if base_mode(s) == Mode.Edit {
+        if s.edit is .Some(edit) { path.push(" › ${edit.name.as_str()} › Edit") }
+    }
     path
 }
 
@@ -55,8 +61,10 @@ pub fn resource_title(resource: Resource) -> str {
     }
 }
 
-/// What is on screen, also while a menu lies over it.
-priv fn base_mode(s: State) -> Mode { if s.mode == Mode.Menu { s.menu_over } else { s.mode } }
+/// What is on screen, also while a menu or a question lies over it.
+priv fn base_mode(s: State) -> Mode {
+    if s.mode == Mode.Menu { s.menu_over } else if s.mode == Mode.Confirm { s.confirm_over } else if s.mode == Mode.Find { s.find_over } else { s.mode }
+}
 
 priv fn is_log(mode: Mode) -> bool { mode == Mode.Logs || mode == Mode.LogSearch || mode == Mode.LogEntry }
 
@@ -91,23 +99,13 @@ priv fn page_label(page: Page) -> str {
 }
 
 /// One manifest line, with the key tinted so the structure is easy to scan.
-priv fn draw_yaml_line(line: str, mut v: tui.View<Msg>) {
-    let th = v.theme()
-    let text = clean(line)
-    try {
-        let colon = text.find(":")?
-        let key = text[0..colon + 1].clone()
-        let value = text[colon + 1..].clone()
-        v.rich(height: .fixed(1)) { v =>
-            v.span(key, tui.Style { foreground: th.accent.foreground })
-            v.span(value, tui.Style { foreground: th.text.foreground })
-        }
-    } catch {
-        std.NotFound => v.text(text, pen(th.text)),
-    }
+priv fn draw_yaml_line(line: str, width: u64, word: str, current: bool, mut v: tui.View<Msg>) {
+    let key = try { line.find(":")? + 1 } catch { std.NotFound => 0 }
+    let from = if current { start_for_hit(line, word, width) } else { 0u64 }
+    draw_found(line, from, line.len(), key, word, current, v.theme().text, mut v)
 }
 
-priv fn draw_yaml(s: State, height: u64, mut v: tui.View<Msg>) {
+priv fn draw_yaml(s: State, width: u64, height: u64, mut v: tui.View<Msg>) {
     let th = v.theme()
     v.col(width: .Fill, height: .Fill, padding: .x(1)) { v =>
         if s.yaml_name is .Some(name) {
@@ -116,9 +114,10 @@ priv fn draw_yaml(s: State, height: u64, mut v: tui.View<Msg>) {
         if s.yaml_lines.is_empty() {
             v.text("Loading...", pen(th.quiet))
         }
+        let hit = s.finder.line()
         for i in s.yaml_top..s.yaml_lines.len() {
             if i - s.yaml_top >= height { break }
-            draw_yaml_line(s.yaml_lines[i], mut v)
+            draw_yaml_line(s.yaml_lines[i], std.u64.saturating_sub(width, 2), s.finder.text, hit == Option<u64>.Some(i), mut v)
         }
     }
 }
@@ -131,6 +130,17 @@ priv fn draw_status(s: State, mut v: tui.View<Msg>) {
         } else if s.mode == Mode.LogSearch {
             v.text("/${s.log.search}█", pen(th.accent))
         } else {
+            let reading = base_mode(s) == Mode.Yaml || base_mode(s) == Mode.Describe
+            if s.mode == Mode.Find || (reading && !s.finder.text.is_empty() && s.notice is .Quiet) {
+                draw_find_status(s, mut v)
+                return
+            }
+            if s.rollout is .Some(rollout) {
+                if s.notice is .Quiet {
+                    draw_rollout(rollout, mut v)
+                    return
+                }
+            }
             match s.notice {
                 .Success { text } => v.text_untrusted(text, pen(th.ok)),
                 .Problem { text } => v.text_untrusted(text, pen(th.danger)),
@@ -172,21 +182,36 @@ priv fn enter_word(s: State) -> Option<str> {
     .None
 }
 
+priv fn find_hints(s: State, mut hints: Vec<Hint>) {
+    if s.finder.hits.len() > 1 { hint(mut hints, "n/N", "next/previous") }
+    hint(mut hints, "/", "find")
+}
+
 priv fn hints_for(s: State) -> Vec<Hint> {
     let hints: Vec<Hint> = []
     if s.mode == Mode.Confirm {
-        hint(mut hints, "y", "confirm")
+        if s.warning_ready { hint(mut hints, "y", "confirm") }
         hint(mut hints, "n", "cancel")
+    } else if s.mode == Mode.Find {
+        hint(mut hints, "enter", "done")
+        hint(mut hints, "esc", "cancel")
     } else if s.mode == Mode.Yaml {
+        find_hints(s, mut hints)
         hint(mut hints, "j/k", "scroll")
         hint(mut hints, "space", "page")
         hint(mut hints, "g/G", "top/end")
-        hint(mut hints, "esc", "back")
+        hint(mut hints, "esc", if s.finder.text.is_empty() { "back" } else { "clear" })
     } else if s.mode == Mode.Describe {
+        find_hints(s, mut hints)
         hint(mut hints, "e", "events")
         hint(mut hints, "j/k", "scroll")
         hint(mut hints, "space", "page")
         hint(mut hints, "g/G", "top/end")
+        hint(mut hints, "esc", if s.finder.text.is_empty() { "back" } else { "clear" })
+    } else if s.mode == Mode.History {
+        hint(mut hints, "enter", "roll back")
+        hint(mut hints, "j/k", "version")
+        hint(mut hints, "space", "more changes")
         hint(mut hints, "esc", "back")
     } else if s.mode == Mode.Vitals {
         hint(mut hints, "enter", "logs")
@@ -214,6 +239,22 @@ priv fn hints_for(s: State) -> Vec<Hint> {
         hint(mut hints, "tab", "other port")
         if s.forward_form is .Some(form) {
             if form.declared.len() > 1 { hint(mut hints, "↑/↓", "declared ports") }
+        }
+        hint(mut hints, "esc", "cancel")
+    } else if s.mode == Mode.Edit {
+        if s.edit is .Some(edit) {
+            if edit.stage == EditStage.Ready && !edit.changes.is_empty() { hint(mut hints, "y", "save") }
+            if edit.stage != EditStage.Saving && edit.stage != EditStage.Trying { hint(mut hints, "e", "edit again") }
+            if !edit.rows.is_empty() { hint(mut hints, "j/k", "scroll") }
+        }
+        hint(mut hints, "esc", "discard")
+    } else if s.mode == Mode.Image {
+        hint(mut hints, "enter", "check and ask")
+        if s.image_form is .Some(form) {
+            if form.at < form.containers.len() {
+                if !form.containers[form.at].used.is_empty() { hint(mut hints, "↑/↓", "used before") }
+            }
+            if form.containers.len() > 1 { hint(mut hints, "tab", "other container") }
         }
         hint(mut hints, "esc", "cancel")
     } else if s.mode == Mode.Forwards {
@@ -307,11 +348,15 @@ priv fn headline(request: Request) -> Option<Headline> {
             .Some(Headline { title: "Restart ${kind_word(workload)} ${name.as_str()}?", place: place.clone() }),
         .Scale { place, workload, name, replicas: _ } =>
             .Some(Headline { title: "Scale ${kind_word(workload)} ${name.as_str()}?", place: place.clone() }),
+        .RollBack { place, workload, name, from: _, to } =>
+            .Some(Headline { title: "Roll ${kind_word(workload)} ${name.as_str()} back to ${to.as_str()}?", place: place.clone() }),
+        .SetImage { place, workload, name, .. } =>
+            .Some(Headline { title: "Change the image of ${kind_word(workload)} ${name.as_str()}?", place: place.clone() }),
         _ => .None,
     }
 }
 
-priv fn draw_confirm(s: State, mut v: tui.View<Msg>) {
+priv fn draw_confirm(s: State, screen_width: u64, mut v: tui.View<Msg>) {
     let th = v.theme()
     if s.pending is .Some(request) {
         if headline(request) is .Some(head) {
@@ -320,7 +365,14 @@ priv fn draw_confirm(s: State, mut v: tui.View<Msg>) {
                 v.text_untrusted("namespace ${head.place.ns.as_str()}", pen(th.quiet))
                 v.text_untrusted("context ${head.place.context.as_str()}", pen(th.quiet))
                 v.text(" ")
-                v.text_untrusted(s.warning, pen(th.warn))
+                let room = std.num.max(std.num.min(std.u64.saturating_sub(screen_width, 8), 90), 1)
+                for line in s.warning.lines() {
+                    for piece in pieces_of(clean(line), room) {
+                        v.text(piece, pen(th.warn))
+                    }
+                }
+                let trying = !s.warning_ready && request is .SetImage { .. } && !s.warning.contains("✖ Refused")
+                if trying { v.text("Asking the cluster whether it accepts this...", pen(th.quiet)) }
                 v.text(" ")
                 v.text(if s.warning_ready { "y confirm    n cancel" } else { "n cancel" }, pen(th.accent))
             }
@@ -343,7 +395,7 @@ priv fn draw_scale(s: State, mut v: tui.View<Msg>) {
 priv fn draw_help(mut v: tui.View<Msg>) {
     let th = v.theme()
     let lines = [
-        "/               search every column",
+        "/  n  N         search a list or log; find in YAML",
         "f  o  b         filter, sort, group pods by app",
         "esc             undo the last of these, or go back",
         "enter           open: cluster, workload, pod logs",
@@ -353,11 +405,12 @@ priv fn draw_help(mut v: tui.View<Msg>) {
         "s               open a shell in a pod",
         "p  P            forward a port, list the forwards",
         "d               delete pod",
+        "e  h  i         edit, history and rollback, change image",
         "r  s            restart, scale a workload",
+        "u  esc          undo a rollout, hide its progress",
         "t               themes",
-        "i               details, on wide terminals",
-        ":               go to any resource type",
-        ":ns <name>      switch namespace by name",
+        "I               details, on wide terminals",
+        ":  :ns <name>   go to any type, or namespace by name",
         "c n 1 2 3, tab  contexts, namespaces, pods, ...",
         "j k g G         move",
         "q, ctrl-c       quit",
@@ -374,12 +427,21 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
     let screen = v.height().to_u64()
     let full = v.width().to_u64()
     let base = base_mode(s)
-    let chrome = if base == Mode.Yaml { CHROME_ROWS } else if is_log(base) { LOG_CHROME_ROWS } else if base == Mode.Vitals { VITALS_CHROME_ROWS } else if base == Mode.Describe { DESCRIBE_CHROME_ROWS } else { LIST_CHROME_ROWS }
+    let chrome = if base == Mode.Yaml { CHROME_ROWS } else if is_log(base) { LOG_CHROME_ROWS } else if base == Mode.Vitals { VITALS_CHROME_ROWS } else if base == Mode.Describe { DESCRIBE_CHROME_ROWS } else if base == Mode.History { HISTORY_CHROME_ROWS } else if base == Mode.Edit { EDIT_CHROME_ROWS } else { LIST_CHROME_ROWS }
     let height = if screen > chrome { screen - chrome } else { 1 }
     s.page_size = height
     if is_log(base) { settle_log(mut s.log, full, height) }
     if base == Mode.Vitals { s.vitals_top = std.num.min(s.vitals_top, std.u64.saturating_sub(vitals_rows(s, full).len(), height)) }
     if base == Mode.Describe { s.description.settle(std.num.max(std.u64.saturating_sub(full, 2), 1), height) }
+    if base == Mode.History { s.history.settle(std.num.max(std.u64.saturating_sub(full, 2), 1), height) }
+    if base == Mode.Edit {
+        // Moved out and back, as a manifest is too long to copy for every frame.
+        if std.mem.replace(mut s.edit, .None) is .Some(open) {
+            let edit = open
+            edit.settle(std.num.max(std.u64.saturating_sub(full, 2), 1), height)
+            s.edit = .Some(move edit)
+        }
+    }
     keep_cursor_visible(mut s, height)
     let theme = themed(v.theme(), s.look)
     let given = v.swap_theme(theme.clone())
@@ -391,10 +453,14 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
         } else if base == Mode.Vitals {
             draw_vitals(s, full, height, mut v)
         } else if base == Mode.Describe {
-            draw_description(s.description, height, mut v)
+            draw_description(s.description, s.finder, height, mut v)
+        } else if base == Mode.History {
+            draw_history(s.history, full, height, mut v)
+        } else if base == Mode.Edit {
+            if s.edit is .Some(edit) { draw_edit(edit, full, height, mut v) }
         } else if base == Mode.Yaml {
             v.text(" ")
-            draw_yaml(s, height, mut v)
+            draw_yaml(s, full, height, mut v)
         } else {
             draw_list(s, full, height, mut v)
         }
@@ -402,9 +468,10 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
         draw_hints(s, full, mut v)
     }
     match s.mode {
-        .Confirm => draw_confirm(s, mut v),
+        .Confirm => draw_confirm(s, full, mut v),
         .Scale => draw_scale(s, mut v),
         .Help => draw_help(mut v),
+        .Image => draw_image_form(s, full, mut v),
         .Forward => draw_forward_form(s, full, mut v),
         .Forwards => draw_forwards(s, full, screen, mut v),
         .Menu => {

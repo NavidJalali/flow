@@ -1,0 +1,196 @@
+/// Follows a change until every pod has it, on its own thread. Nothing is asked
+/// of the cluster while nothing is rolling out.
+namespace flow
+
+@derive(std.Eq, Copy)
+pub enum Stage {
+    Rolling
+    /// It takes longer than the workload allows.
+    Stalled
+    Paused
+    /// This workload only replaces pods that someone deletes.
+    OnDelete
+    Finished
+}
+
+@derive(std.Eq, Copy)
+pub struct Progress {
+    stage: Stage
+    /// Pods of the new version that are ready.
+    ready: u64
+    wanted: u64
+    /// Pods of the new version that fail.
+    failing: u64
+    /// The version being rolled out, where it is known.
+    revision: Option<id.Revision>
+}
+
+pub enum RolloutRequest {
+    Follow { rollout: id.RolloutId, place: Place, workload: Workload, name: id.ObjectName }
+    Stop
+}
+
+/// What a workload says about itself.
+struct WorkloadStatus {
+    /// Whether the last change has been noticed yet.
+    observed: bool
+    wanted: u64
+    total: u64
+    updated: u64
+    available: u64
+    /// Pods that keep the old version on purpose.
+    held_back: u64
+    stage: Stage
+    /// The name of a stateful set's new version.
+    version: str
+    selector: str
+}
+
+const ROLLOUT_POLL_NS: u64 = 2_000_000_000
+
+pub fn status_args(place: Place, workload: Workload, name: id.ObjectName) -> Vec<str> {
+    let path = r#"jsonpath={.metadata.generation}{"\t"}{.status.observedGeneration}{"\t"}{.spec.replicas}{"\t"}{.status.replicas}{"\t"}{.status.updatedReplicas}{"\t"}{.status.availableReplicas}"#
+    path.push(r#"{"\t"}{.spec.updateStrategy.rollingUpdate.partition}{"\t"}{.spec.updateStrategy.type}{"\t"}{.spec.paused}{"\t"}{.status.conditions[?(@.type=="Progressing")].reason}"#)
+    path.push(r#"{"\t"}{.status.updateRevision}{"\t"}{.spec.selector}"#)
+    place_args(place, ["get", workload.kubectl(), name.as_str(), "-o", path])
+}
+
+/// A line for each pod, and for each replica set that may own some.
+pub fn members_args(place: Place, workload: Workload, selector: str) -> Vec<str> {
+    let kinds = match workload {
+        .Deployment => "replicasets,pods",
+        .StatefulSet => "pods",
+    }
+    let path = r#"jsonpath={range .items[*]}{.kind}{"\t"}{.metadata.name}{"\t"}{.metadata.ownerReferences[0].name}{"\t"}{.metadata.annotations.deployment\.kubernetes\.io/revision}{"\t"}{.metadata.labels.controller-revision-hash}"#
+    path.push(r#"{"\t"}{.status.conditions[?(@.type=="Ready")].status}{"\t"}{.status.containerStatuses[*].state.waiting.reason}{" "}{.status.initContainerStatuses[*].state.waiting.reason}{"\n"}{end}"#)
+    place_args(place, ["get", kinds, "--selector=$selector", "-o", path])
+}
+
+/// Absent means zero: Kubernetes leaves out counts that are.
+priv fn count_or_zero(words: Vec<str>, i: u64) -> u64 { (try count_of(word_at(words, i))).ok() ?? 0 }
+
+priv fn read_status(text: str) -> WorkloadStatus fails { std.Malformed } {
+    let words = text.split("\t")
+    if words.len() < 12 { fail std.Malformed { at: 0 } }
+    let stage: Stage = if words[8] == "true" { .Paused }
+        else if words[7] == "OnDelete" { .OnDelete }
+        else if words[9] == "ProgressDeadlineExceeded" { .Stalled }
+        else { .Rolling }
+    WorkloadStatus {
+        observed: count_or_zero(words, 1) >= count_of(words[0])?,
+        wanted: count_or_zero(words, 2),
+        total: count_or_zero(words, 3),
+        updated: count_or_zero(words, 4),
+        available: count_or_zero(words, 5),
+        held_back: count_or_zero(words, 6),
+        stage,
+        version: words[10].clone(),
+        selector: label_selector(words[11])?,
+    }
+}
+
+priv fn is_finished(w: WorkloadStatus) -> bool {
+    w.observed && w.updated + w.held_back >= w.wanted && w.total <= w.updated + w.held_back && w.available >= w.wanted
+}
+
+/// The replica set of the newest version, and its number.
+priv fn newest_set(lines: Vec<str>, name: id.ObjectName) -> Option<(str, id.Revision)> {
+    let newest: Option<(str, id.Revision)> = .None
+    for line in lines {
+        let words = line.split("\t")
+        if word_at(words, 0) != "ReplicaSet" || word_at(words, 2) != name.as_str() { continue }
+        if (try id.Revision.parse(word_at(words, 3))).ok() is .Some(revision) {
+            let newer = match newest {
+                .Some(found) => revision.is_after(found.1),
+                .None => true,
+            }
+            if newer { newest = .Some((word_at(words, 1), revision)) }
+        }
+    }
+    newest
+}
+
+priv fn has_failure(reasons: str) -> bool {
+    for reason in reasons.split(" ") {
+        if !reason.is_empty() && condition_of(reason, .None).health == Health.Failing { return true }
+    }
+    false
+}
+
+priv fn progress_of(status: WorkloadStatus, workload: Workload, name: id.ObjectName, members: str) -> Progress {
+    let lines = members.lines()
+    let progress = Progress {
+        stage: if is_finished(status) { .Finished } else { status.stage },
+        ready: 0,
+        wanted: std.u64.saturating_sub(status.wanted, status.held_back),
+        failing: 0,
+        revision: .None,
+    }
+    // Until the change is noticed, the newest version is still the old one.
+    if !status.observed {
+        progress.stage = .Rolling
+        return progress
+    }
+    let version = status.version.clone()
+    if workload == Workload.Deployment {
+        if newest_set(lines, name) is .Some(found) {
+            version = found.0.clone()
+            progress.revision = .Some(found.1)
+        }
+    }
+    for line in lines {
+        let words = line.split("\t")
+        if word_at(words, 0) != "Pod" { continue }
+        let of = if workload == Workload.Deployment { word_at(words, 2) } else { word_at(words, 4) }
+        if version.is_empty() || of != version { continue }
+        if word_at(words, 5) == "True" { progress.ready += 1 }
+        if has_failure(word_at(words, 6)) { progress.failing += 1 }
+    }
+    progress
+}
+
+priv fn check_rollout(kubectl: Kubectl, place: Place, workload: Workload, name: id.ObjectName) -> Progress needs { std.sys.Process } fails { KubectlError } {
+    let printed = capture(kubectl, status_args(place, workload, name))?
+    let status = try { read_status(printed)? } catch {
+        std.Malformed { .. } => fail KubectlError { message: "kubectl did not say how ${name.as_str()} is doing" },
+    }
+    progress_of(status, workload, name, capture(kubectl, members_args(place, workload, status.selector))?)
+}
+
+/// Follows the last rollout asked for until it is finished, or the channel closes.
+pub fn follow_rollouts(
+    kubectl: Kubectl,
+    requests: std.sync.Channel<RolloutRequest>,
+    results: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Process, terminal.TermWakeSys } {
+    let followed: RolloutRequest = .Stop
+    loop {
+        match requests.recv_timeout(if followed is .Stop { IDLE_NS } else { ROLLOUT_POLL_NS }) {
+            .Ok(first) => {
+                // Only the last thing asked for still matters.
+                followed = first.clone()
+                loop {
+                    match requests.try_recv() {
+                        .Ok(next) => followed = next.clone(),
+                        .Err(_) => break,
+                    }
+                }
+            }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => break,
+        }
+        let finished = false
+        if followed is .Follow { rollout, place, workload, name } {
+            let told = try {
+                let progress = check_rollout(kubectl, place, workload, name)?
+                finished = progress.stage == Stage.Finished
+                Msg.Progressed { rollout, progress }
+            } catch {
+                KubectlError { message } => .ProgressFailed { rollout, error: message },
+            }
+            deliver(results, waker, move told)
+        }
+        if finished { followed = .Stop }
+    }
+}

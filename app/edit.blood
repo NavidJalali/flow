@@ -1,0 +1,230 @@
+/// Being on the way through an edit: into the editor, trying what was written,
+/// and looking at what it would change before it is saved.
+namespace flow
+
+@derive(std.Eq)
+pub enum EditStage {
+    /// The manifest is being read. Any key takes it back.
+    Reading
+    InEditor
+    Trying
+    Ready
+    Refused { error: str }
+    /// Someone else changed it, into this.
+    Overtaken { fresh: str }
+    Saving
+}
+
+pub struct Edit {
+    target: Target
+    name: id.ObjectName
+    stage: EditStage
+    base: str
+    text: str
+    changes: Vec<Change>
+    keeper: Option<str>
+    before: Option<id.Revision>
+    /// Tells the answer about this text from those about earlier ones.
+    attempt: u64
+    /// Asked once already whether to throw it away.
+    leaving: bool
+    rows: Vec<ChangeRow>
+    width: u64
+    top: u64
+}
+
+priv fn ask_edit(mut s: State, target: Target, name: id.ObjectName) {
+    s.edit = .Some(Edit {
+        target: target.clone(),
+        name: name.clone(),
+        stage: .Reading,
+        base: "",
+        text: "",
+        changes: [],
+        keeper: .None,
+        before: .None,
+        attempt: 0,
+        leaving: false,
+        rows: [],
+        width: 0,
+        top: 0,
+    })
+    s.outbox.push(.ReadForEdit { target: target.clone(), name: name.clone() })
+    s.notice = .Hint { text: "Reading ${name.as_str()}..." }
+}
+
+/// A key pressed before the editor opens means something else is wanted.
+priv fn take_back_edit(mut s: State) {
+    if s.edit is .Some(edit) {
+        if edit.stage == EditStage.Reading { s.edit = .None }
+    }
+}
+
+/// What the terminal leaves behind is not kept up to date meanwhile.
+priv fn enter_editor(mut s: State, move edit: Edit) {
+    edit.stage = .InEditor
+    s.editor = .Some(EditorJob { title: edit.name.as_str(), text: edit.text.clone() })
+    s.edit = .Some(move edit)
+    s.list_outbox.push(.Stop)
+}
+
+/// Takes the manifest that was asked for, if it still is.
+priv fn hear_manifest(mut s: State, target: Target, name: id.ObjectName, text: str, error: str) {
+    if s.edit is .Some(open) {
+        if open.stage != EditStage.Reading || open.target != target || open.name != name { return }
+        s.notice = .Quiet
+        if !error.is_empty() {
+            s.edit = .None
+            s.notice = .Problem { text: "Cannot edit it: $error" }
+            return
+        }
+        let edit = open.clone()
+        edit.base = text.clone()
+        edit.text = text.clone()
+        enter_editor(mut s, move edit)
+    }
+}
+
+priv fn try_again(mut s: State, move edit: Edit) {
+    edit.stage = .Trying
+    edit.attempt += 1
+    edit.leaving = false
+    edit.width = 0
+    edit.top = 0
+    s.outbox.push(.TryEdit { target: edit.target.clone(), name: edit.name.clone(), attempt: edit.attempt, base: edit.base.clone(), text: edit.text.clone() })
+    s.edit = .Some(move edit)
+    s.mode = .Edit
+}
+
+/// The terminal is flow's again.
+pub fn editor_closed(mut s: State, result: EditorResult) {
+    let given = match s.editor {
+        .Some(job) => job.text.clone(),
+        .None => "",
+    }
+    s.editor = .None
+    watch(mut s)
+    let edit = match s.edit {
+        .Some(open) => open.clone(),
+        .None => return,
+    }
+    // An edit that was already under way is not lost by leaving the editor.
+    let fresh = edit.text == edit.base
+    match result {
+        .Written { text } => {
+            if !text.trim().is_empty() && (text != given || !fresh) {
+                edit.text = text.clone()
+                try_again(mut s, move edit)
+                return
+            }
+            s.notice = .Hint { text: "Nothing was changed. An editor with its own window needs to wait, as in EDITOR=\"code --wait\"." }
+        }
+        .GaveUp => s.notice = .Hint { text: "The editor gave up, so nothing was changed." },
+        .Failed { error } => s.notice = .Problem { text: error.clone() },
+    }
+    if fresh {
+        s.edit = .None
+        s.mode = .List
+    } else {
+        try_again(mut s, move edit)
+    }
+}
+
+priv fn hear_edit(mut s: State, attempt: u64, outcome: EditOutcome) {
+    if s.edit is .Some(open) {
+        if open.stage != EditStage.Trying || open.attempt != attempt { return }
+        let edit = open.clone()
+        edit.width = 0
+        edit.changes = []
+        match outcome {
+            .Accepted { draft } => {
+                edit.stage = .Ready
+                edit.base = draft.base.clone()
+                edit.text = draft.text.clone()
+                edit.changes = draft.changes.clone()
+                edit.keeper = draft.keeper.clone()
+                edit.before = draft.before
+            }
+            .Refused { error } => edit.stage = .Refused { error: error.clone() },
+            .Overtaken { fresh } => edit.stage = .Overtaken { fresh: fresh.clone() },
+        }
+        s.edit = .Some(move edit)
+    }
+}
+
+/// How saving went. Answers whether that was about an edit on screen.
+priv fn hear_saved(mut s: State, error: str) -> bool {
+    if s.edit is .Some(open) {
+        if open.stage != EditStage.Saving { return false }
+        if error.is_empty() {
+            s.edit = .None
+            if s.mode == Mode.Edit { s.mode = .List }
+            return true
+        }
+        let edit = open.clone()
+        // It is tried on the newer version, and looked at again.
+        if is_conflict(error) {
+            try_again(mut s, move edit)
+            return true
+        }
+        edit.stage = .Refused { error: error.clone() }
+        edit.changes = []
+        edit.width = 0
+        s.edit = .Some(move edit)
+        return true
+    }
+    false
+}
+
+priv fn edit_again(mut s: State, move edit: Edit) {
+    if edit.stage is .Overtaken { fresh } {
+        let newer = fresh.clone()
+        edit.text = overtaken_text(edit.base, edit.text, newer)
+        edit.base = newer
+    }
+    enter_editor(mut s, move edit)
+}
+
+priv fn leave_edit(mut s: State, move edit: Edit) {
+    if edit.stage == EditStage.Saving || edit.leaving {
+        s.edit = .None
+        s.mode = .List
+        return
+    }
+    edit.leaving = true
+    s.edit = .Some(move edit)
+    s.notice = .Hint { text: "Press esc again to throw your edit away." }
+}
+
+priv fn on_edit_key(mut s: State, code: u32) {
+    let edit = match std.mem.replace(mut s.edit, .None) {
+        .Some(open) => open,
+        .None => {
+            s.mode = .List
+            return
+        }
+    }
+    if code == terminal.KEY_ESCAPE {
+        leave_edit(mut s, move edit)
+        return
+    }
+    edit.leaving = false
+    if code == 'e' && edit.stage != EditStage.Saving && edit.stage != EditStage.Trying {
+        edit_again(mut s, move edit)
+        return
+    }
+    if code == 'y' && edit.stage == EditStage.Ready && !edit.changes.is_empty() {
+        edit.stage = .Saving
+        s.outbox.push(.SaveEdit { target: edit.target.clone(), name: edit.name.clone(), text: edit.text.clone(), before: edit.before })
+        s.unfinished += 1
+    } else if code == 'j' || code == terminal.KEY_DOWN {
+        edit.top += 1
+    } else if code == 'k' || code == terminal.KEY_UP {
+        edit.top = std.u64.saturating_sub(edit.top, 1)
+    } else if code == terminal.KEY_PAGE_DOWN || code == ' ' {
+        edit.top += s.page_size
+    } else if code == terminal.KEY_PAGE_UP {
+        edit.top = std.u64.saturating_sub(edit.top, s.page_size)
+    }
+    s.edit = .Some(move edit)
+}

@@ -1,0 +1,178 @@
+namespace flow
+
+priv fn runs_image(container: str, now: str, before: str) -> ContainerImage fails { std.Malformed } {
+    let used: Vec<id.ImageRef> = []
+    for raw in before.split(" ") {
+        if !raw.is_empty() { used.push(id.ImageRef.parse(raw)?) }
+    }
+    ContainerImage { container: id.ContainerName.parse(container)?, image: id.ImageRef.parse(now)?, used }
+}
+
+/// The dialog for `api`, which runs two containers.
+priv fn choosing(keeper: Option<str>) -> State fails { std.Malformed } {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, 'i')
+    let versions: Vec<Version> = []
+    versions.push(version("14", 1)?)
+    let containers: Vec<ContainerImage> = []
+    containers.push(runs_image("app", "r.io/api:1.9.0", "r.io/api:1.8.2 r.io/api:1.8.1")?)
+    containers.push(runs_image("proxy", "r.io/proxy:3", "")?)
+    apply(mut s, .Past { place: place_of("c1", "shop")?, workload: .Deployment, name: object("api")?, past: Past { versions, keeper: keeper.clone(), containers } })
+    let _ = sent(mut s)
+    s
+}
+
+priv fn trial_arrives(mut s: State, raw: str, move trial: Trial) fails { std.Malformed } {
+    apply(mut s, .Tried { place: place_of("c1", "shop")?, workload: .Deployment, name: object("api")?, container: id.ContainerName.parse("app")?, image: id.ImageRef.parse(raw)?, trial })
+}
+
+priv fn typed(s: State) -> str {
+    match s.image_form {
+        .Some(form) => form.text.clone(),
+        .None => "closed",
+    }
+}
+
+test "i asks about a workload, and explains itself elsewhere" {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, 'i')
+    assert s.mode == Mode.Image && sent(mut s) == "past c1 shop deployments api"
+    assert drawn(mut s, 100, 24).contains("Loading...")
+    // Nothing can be typed over an image that is not known yet.
+    type_text(mut s, "1.2")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert typed(s) == "" && s.mode == Mode.Image
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.mode == Mode.List && typed(s) == "closed"
+    let pods = opened("api")?
+    let _ = press(mut pods, 'i')
+    assert pods.mode == Mode.List && pods.notice is .Hint { .. } && pods.details_open
+}
+
+test "a typed tag is tried first, and only then can be confirmed" {
+    let s = choosing(.None)?
+    type_text(mut s, "1.9.1")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "try c1 shop deployments api app=r.io/api:1.9.1"
+    assert drawn(mut s, 100, 24).contains("Asking the cluster")
+    let _ = press(mut s, 'y')
+    assert s.mode == Mode.Confirm && sent(mut s) == ""
+    trial_arrives(mut s, "r.io/api:1.9.1", .Accepted)?
+    let app = drawn(mut s, 100, 24)
+    assert app.contains("app: r.io/api:1.9.0") && app.contains("→ r.io/api:1.9.1") && app.contains("accepts it")
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "image c1 shop deployments api app=r.io/api:1.9.1"
+    assert s.mode == Mode.List && typed(s) == "closed" && s.unfinished == 1
+}
+
+test "what the cluster refuses cannot be confirmed, and can be corrected" {
+    let s = choosing(.None)?
+    type_text(mut s, "bad")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = sent(mut s)
+    trial_arrives(mut s, "r.io/api:bad", .Refused { error: "tag not allowed" })?
+    let app = drawn(mut s, 100, 24)
+    assert app.contains("Refused: tag not allowed") && !app.contains("y confirm")
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "" && s.unfinished == 0
+    let _ = press(mut s, 'n')
+    assert s.mode == Mode.Image && typed(s) == "bad"
+}
+
+test "an answer about another image does not count" {
+    let s = choosing(.None)?
+    type_text(mut s, "1")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, 'n')
+    type_text(mut s, "2")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    trial_arrives(mut s, "r.io/api:1", .Accepted)?
+    assert !s.warning_ready && typed(s) == "12"
+    trial_arrives(mut s, "r.io/api:12", .Untried)?
+    assert s.warning_ready && s.warning.contains("cannot try")
+}
+
+test "arrows go through the versions used before, and tab to the other container" {
+    let s = choosing(.None)?
+    assert typed(s) == "1.9.0"
+    let _ = press(mut s, terminal.KEY_DOWN)
+    assert typed(s) == "1.8.2"
+    let _ = press(mut s, terminal.KEY_DOWN)
+    let _ = press(mut s, terminal.KEY_DOWN)
+    assert typed(s) == "1.8.1"
+    let app = drawn(mut s, 100, 24)
+    assert app.contains("used before") && app.contains("▌ 1.8.1") && app.contains("1 of 2")
+    let _ = press(mut s, terminal.KEY_TAB)
+    assert typed(s) == "3"
+    let _ = press(mut s, terminal.KEY_TAB)
+    assert typed(s) == "1.9.0"
+}
+
+test "backspace edits the version in use, and a letter replaces it" {
+    let s = choosing(.None)?
+    let _ = press(mut s, terminal.KEY_BACKSPACE)
+    type_text(mut s, "1")
+    assert typed(s) == "1.9.1"
+    let t = choosing(.None)?
+    type_text(mut t, "q")
+    assert typed(t) == "q" && t.mode == Mode.Image
+}
+
+test "the image in use, and what is no image, go no further" {
+    let s = choosing(.None)?
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.Image && s.notice is .Hint { .. } && sent(mut s) == ""
+    type_text(mut s, "a=b")
+    assert drawn(mut s, 100, 24).contains("not a tag")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.mode == Mode.Image && s.notice is .Problem { .. } && sent(mut s) == ""
+}
+
+test "a new image can be undone, and says who may do so too" {
+    let s = choosing(.Some("Flux"))?
+    type_text(mut s, "2")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.warning.contains("Flux manages this")
+    if s.pending is .Some(.SetImage { from, .. }) { assert from == Option<id.Revision>.Some(number("14")?) } else { assert false }
+}
+
+test "a pasted image is taken whole, and a paste elsewhere never acts as keys" {
+    let s = choosing(.None)?
+    on_paste(mut s, "  r.io/api:2.0\n")
+    assert typed(s) == "r.io/api:2.0" && s.mode == Mode.Image
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "try c1 shop deployments api app=r.io/api:2.0"
+    trial_arrives(mut s, "r.io/api:2.0", .Accepted)?
+    on_paste(mut s, "y")
+    assert s.mode == Mode.Confirm && sent(mut s) == ""
+    let t = opened("api db")?
+    on_paste(mut t, "dq")
+    assert t.mode == Mode.List && sent(mut t) == ""
+    let _ = press(mut t, '/')
+    on_paste(mut t, "db\n")
+    assert t.narrowing.search == "db" && t.mode == Mode.Search
+}
+
+test "reads what was pasted out of the input" {
+    let rx = std.bytes.of_str("xx1.9.1yy")
+    let event: terminal.Event = .Paste { span: std.bytes.Span { off: 2, len: 5 } }
+    assert pasted(event, rx) == Option<str>.Some("1.9.1")
+    assert pasted(.None, rx) is .None
+}
+
+test "the image dialog says what went wrong, and fits any size" {
+    let s = on_workloads('2', "api")?
+    let _ = press(mut s, 'i')
+    apply(mut s, .PastFailed { place: place_of("c1", "shop")?, workload: .Deployment, name: object("api")?, error: "deployments is forbidden" })
+    assert drawn(mut s, 100, 24).contains("deployments is forbidden")
+    let t = choosing(.Some("Argo CD"))?
+    for size in [(140u16, 30u16), (24u16, 8u16), (10u16, 3u16), (1u16, 1u16)] {
+        let _ = drawn(mut t, size.0, size.1)
+    }
+    type_text(mut t, "2")
+    let _ = press(mut t, terminal.KEY_ENTER)
+    trial_arrives(mut t, "r.io/api:2", .Refused { error: "\u{1b}]0;pwned\u{7}" })?
+    for size in [(140u16, 30u16), (24u16, 8u16), (10u16, 3u16), (1u16, 1u16)] {
+        assert !drawn(mut t, size.0, size.1).ansi_str().contains("\u{1b}]0;pwned")
+    }
+}

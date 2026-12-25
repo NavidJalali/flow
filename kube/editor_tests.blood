@@ -1,0 +1,35 @@
+namespace flow
+
+/// What the editor named by `setting` makes of `n: 3`, and what it leaves behind.
+priv fn edited_with(setting: str) -> (EditorResult, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let folder = std.r#test.TempDir.with_prefix("flow editor test")?
+    let result = edit_with("$setting; $EDITOR_SCRIPT", EditorJob { title: "api", text: "n: 3\n" }, folder.path())
+    let left = (std.sys.Fs.list(folder.path()) catch { std.sys.IoError { .. } => [] }).len()
+    folder.close()?
+    (move result, left)
+}
+
+test "an editor with arguments edits the file, and nothing is left of it" {
+    provide { std.sys.Host } {
+        let (result, left) = edited_with("KUBE_EDITOR='sed -i.bak -e s/3/5/'")?
+        if result is .Written { text } { assert text == "n: 5\n" } else { assert false }
+        assert left == 0
+    }
+}
+
+test "only the user can look into the folder" {
+    provide { std.sys.Host } {
+        let look = r#"KUBE_EDITOR='f() { ls -ld "$(dirname "$1")" | cut -c1-10 > "$1"; }; f'"#
+        let (result, _) = edited_with(look)?
+        if result is .Written { text } { assert text == "drwx------\n" } else { assert false }
+    }
+}
+
+test "an editor that fails, or is not there, changes nothing" {
+    provide { std.sys.Host } {
+        for setting in ["KUBE_EDITOR=false", "KUBE_EDITOR='flow-no-such-editor 2>/dev/null'"] {
+            let (result, left) = edited_with(setting)?
+            assert result is .GaveUp && left == 0
+        }
+    }
+}

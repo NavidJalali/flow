@@ -6,6 +6,7 @@ priv fn confirm(mut s: State, move request: Request, warning: str, ready: bool) 
     s.pending = .Some(move request)
     s.warning = warning.clone()
     s.warning_ready = ready
+    s.confirm_over = if s.mode == Mode.History { .History } else if s.mode == Mode.Image { .Image } else { .List }
     s.mode = .Confirm
 }
 
@@ -14,11 +15,13 @@ priv fn show_yaml(mut s: State, move target: Target, move name: id.ObjectName) {
     s.yaml_name = .Some(name.clone())
     s.yaml_lines = []
     s.yaml_top = 0
+    s.finder = Finder.none()
     s.outbox.push(.Yaml { target: move target, name: move name })
 }
 
 priv fn show_description(mut s: State, move target: Target, move name: id.ObjectName) {
     s.mode = .Describe
+    s.finder = Finder.none()
     s.description = Description.none()
     s.description.target = .Some(target.clone())
     s.description.name = .Some(name.clone())
@@ -42,6 +45,7 @@ priv fn on_vitals_key(mut s: State, code: u32) {
 
 /// The view keeps `top` from going past the end.
 priv fn on_describe_key(mut s: State, code: u32) {
+    if on_found_key(mut s, code) { return }
     let top = s.description.top
     if code == terminal.KEY_ESCAPE || code == 'q' {
         s.description = Description.none()
@@ -68,6 +72,7 @@ priv fn on_describe_key(mut s: State, code: u32) {
 }
 
 priv fn on_yaml_key(mut s: State, code: u32) {
+    if on_found_key(mut s, code) { return }
     let last = if s.yaml_lines.is_empty() { 0 } else { s.yaml_lines.len() - 1 }
     if code == terminal.KEY_ESCAPE || code == 'q' {
         s.mode = .List
@@ -108,13 +113,14 @@ priv fn on_scale_key(mut s: State, code: u32) {
 priv fn on_confirm_key(mut s: State, code: u32) {
     if code == 'n' || code == terminal.KEY_ESCAPE {
         s.pending = .None
-        s.mode = .List
+        s.mode = s.confirm_over
     } else if code == 'y' && s.warning_ready {
         if s.pending is .Some(request) {
             s.outbox.push(request.clone())
             s.unfinished += 1
         }
         s.pending = .None
+        s.image_form = .None
         s.mode = .List
     }
 }
