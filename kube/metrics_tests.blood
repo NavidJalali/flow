@@ -135,8 +135,17 @@ test "bars fill up with use" {
 
 test "asks once for use and once for specs" {
     let place = Place { context: id.ContextName.parse("c1")?, ns: id.Namespace.parse("shop")? }
-    assert std.text.join(usage_args(place), " ") == "--context c1 --request-timeout=15s -n shop top pods --containers"
-    let specs = std.text.join(specs_args(place), " ")
+    assert std.text.join(usage_args(.Within { place: place.clone() }), " ") == "--context c1 --request-timeout=15s -n shop top pods --containers"
+    let specs = std.text.join(specs_args(.Within { place: place.clone() }), " ")
     assert specs.starts_with("--context c1 --request-timeout=15s -n shop get pods -o jsonpath={range .items[*]}")
     assert !specs.contains("env") && !specs.contains("secret")
+}
+
+test "every namespace is measured at once, with pods told apart by theirs" {
+    let every: Reach = .Everywhere { context: id.ContextName.parse("c1")? }
+    assert std.text.join(usage_args(every), " ") == "--context c1 --request-timeout=15s top pods --containers --all-namespaces"
+    let specs = std.text.join(specs_args(every), " ")
+    assert specs.contains(r#"{"P\t"}{.metadata.namespace}{"/"}{.metadata.name}{"\n"}"#) && specs.ends_with(" --all-namespaces")
+    let usage = parse_usage("NAMESPACE   POD   NAME   CPU(cores)   MEMORY(bytes)\nshop        a     app    1m           5Mi\n")
+    assert usage[0].pod == "shop/a" && usage[0].container == "app"
 }

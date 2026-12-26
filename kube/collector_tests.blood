@@ -1,12 +1,12 @@
 namespace flow
 
-priv fn collected(ns: str) -> str needs { std.sys.Process } fails { std.Malformed } {
+priv fn collected(reach: Reach) -> str needs { std.sys.Process } {
     let out: Vec<str> = []
-    for msg in [measure_usage(fake(), demo(ns)?), measure_specs(fake(), demo(ns)?)] {
+    for msg in [measure_usage(fake(), reach), measure_specs(fake(), reach)] {
         match msg {
-            .Specs { place: _, specs } => out.push("${specs.len()} specs"),
-            .Usage { place: _, usage } => out.push("${usage.len()} uses"),
-            .MetricsFailed { place: _, usage, error } => out.push("${if usage { "use" } else { "specs" }} failed: $error"),
+            .Specs { reach: _, specs } => out.push("${specs.len()} specs"),
+            .Usage { reach: _, usage } => out.push("${usage.len()} uses"),
+            .MetricsFailed { reach: _, usage, error } => out.push("${if usage { "use" } else { "specs" }} failed: $error"),
             _ => out.push("unexpected"),
         }
     }
@@ -15,13 +15,26 @@ priv fn collected(ns: str) -> str needs { std.sys.Process } fails { std.Malforme
 
 test "collects limits and use" {
     provide { std.sys.Host } {
-        assert collected("shop")? == "4 uses; 3 specs"
+        assert collected(.Within { place: demo("shop")? }) == "4 uses; 3 specs"
     }
+}
+
+test "collects limits and use of every namespace" {
+    provide { std.sys.Host } {
+        assert collected(.Everywhere { context: demo("shop")?.context.clone() }) == "3 uses; 2 specs"
+    }
+}
+
+test "the specs of a whole cluster are read less often" {
+    let every: Reach = .Everywhere { context: demo("shop")?.context.clone() }
+    let one: Reach = .Within { place: demo("shop")? }
+    assert wants_specs(every, 0) && !wants_specs(every, 1) && !wants_specs(every, 3) && wants_specs(every, 4)
+    assert wants_specs(one, 0) && wants_specs(one, 1)
 }
 
 test "says which part could not be read" {
     provide { std.sys.Host } {
-        assert collected("broken")?.contains("use failed: error: Metrics API not available")
+        assert collected(.Within { place: demo("broken")? }).contains("use failed: error: Metrics API not available")
     }
 }
 
@@ -52,7 +65,7 @@ test "sends use before the specs" {
         defer std.sync.Channel.release(requests)
         let results = std.sync.Channel.new<Msg>(8)
         defer std.sync.Channel.release(results)
-        let _ = requests.send(.Watch { place: demo("shop")? })
+        let _ = requests.send(.Watch { reach: .Within { place: demo("shop")? } })
         let order = scope {
             let collector = fork { collect(fake(), requests, results, waker) }
             let order = ""

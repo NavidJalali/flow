@@ -41,6 +41,16 @@ pub struct Target {
 pub enum Listing {
     Contexts
     Cluster { target: Target }
+    /// Of every namespace. It names no place, so that nothing can be changed by it:
+    /// that takes the namespace of one row.
+    Everywhere { context: id.ContextName, resource: Resource }
+}
+
+/// How much of a cluster is measured.
+@derive(std.Eq)
+pub enum Reach {
+    Within { place: Place }
+    Everywhere { context: id.ContextName }
 }
 
 /// Who owns a pod, which decides what deleting it means.
@@ -255,11 +265,39 @@ priv fn place_args(place: Place, rest: [str]) -> Vec<str> {
     args
 }
 
-/// Pods come with their labels, which tell what app each belongs to.
-pub fn rows_args(target: Target) -> Vec<str> {
-    if target.resource.is_pods() { return place_args(target.place, ["get", "pods", "--show-labels"]) }
-    place_args(target.place, ["get", target.resource.kubectl()])
+priv fn reach_args(reach: Reach, rest: [str]) -> Vec<str> {
+    match reach {
+        .Within { place } => place_args(place, rest),
+        .Everywhere { context } => {
+            let args = base_args(context)
+            for word in rest {
+                args.push(word.clone())
+            }
+            args.push("--all-namespaces")
+            args
+        }
+    }
 }
+
+/// Pods come with their labels, which tell what app each belongs to.
+priv fn list_words(resource: Resource) -> Vec<str> {
+    if resource.is_pods() { owned(["get", "pods", "--show-labels"]) } else { owned(["get", resource.kubectl()]) }
+}
+
+pub fn rows_args(target: Target) -> Vec<str> { place_args(target.place, list_words(target.resource)) }
+
+pub fn everywhere_args(context: id.ContextName, resource: Resource) -> Vec<str> {
+    reach_args(.Everywhere { context: context.clone() }, list_words(resource))
+}
+
+/// Whether the rows say which namespace they are in. kubectl puts that first when
+/// it lists all of them; a type can have a column of its own by that name elsewhere.
+pub fn Table.is_namespaced(table: Table) -> bool {
+    !table.columns.is_empty() && table.columns[0] == "NAMESPACE"
+}
+
+/// Tells apart objects of the same name in different namespaces.
+pub fn name_within(ns: str, name: str) -> str { "$ns/$name" }
 
 /// Turns a command that lists into one that goes on to print every change.
 pub fn watch_args(list: Vec<str>) -> Vec<str> {

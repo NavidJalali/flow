@@ -138,9 +138,10 @@ priv fn storage_rows(mut rows: Vec<VitalsRow>, vitals: PodVitals) {
 
 priv fn space() -> VitalsRow { row_of([]) }
 
+/// `name` is one that `measured_name` made.
 priv fn entry_named(s: State, name: str) -> Option<u64> {
     for i in 0..s.entries.len() {
-        if s.entries[i].name == name { return .Some(i) }
+        if measured_name(s.entries[i].ns, s.entries[i].name) == name { return .Some(i) }
     }
     .None
 }
@@ -162,7 +163,13 @@ priv fn state_row(entry: Entry) -> VitalsRow {
 priv fn vitals_rows(s: State, width: u64) -> Vec<VitalsRow> {
     let rows: Vec<VitalsRow> = []
     let name = match s.vitals_name {
-        .Some(found) => found.as_str(),
+        .Some(found) => {
+            let own: Option<id.Namespace> = match s.subject {
+                .Some(place) => if s.lists_everywhere() { .Some(place.ns.clone()) } else { .None },
+                .None => .None,
+            }
+            measured_name(own, found.as_str())
+        }
         .None => return rows,
     }
     match entry_named(s, name) {

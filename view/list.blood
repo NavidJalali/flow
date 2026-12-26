@@ -232,6 +232,7 @@ priv fn column_pen(th: tui.Theme, entry: Entry, column: Column) -> tui.InkPen {
             .None => th.faint,
         },
         .App => th.link,
+        .Namespace => th.quiet,
         .Age => th.quiet,
         .Other { .. } => th.text,
     }
@@ -312,16 +313,19 @@ priv fn draw_nothing(s: State, mut v: tui.View<Msg>) {
             v.text("✖ Could not list ${page_label(s.page)}", strong(th.danger))
             v.text_untrusted(s.fetch_error, tui.TextOptions { foreground: th.text.foreground, width: .Fill, wrap: true })
             v.text("Trying again every 2 seconds.", pen(th.quiet))
+            if s.lists_everywhere() {
+                if s.place is .Some(place) { v.text_untrusted("If you may not list every namespace, press 0 to list only ${place.ns.as_str()}.", pen(th.quiet)) }
+            }
             if s.page is .Of(.Namespaces) {
                 v.text("If you may not list namespaces, type :ns <name> to switch.", pen(th.quiet))
             }
         } else if !s.loaded {
             v.text(if s.place is .None && !(s.page is .Contexts) { "Connecting..." } else { "Loading ${page_label(s.page)}..." }, pen(th.quiet))
         } else if s.entries.is_empty() {
-            let where_to = match s.place {
+            let where_to = if s.lists_everywhere() { " in any namespace" } else { match s.ground() {
                 .Some(place) => " in ${place.ns.as_str()}",
                 .None => "",
-            }
+            } }
             let inside = if s.page is .Contexts || s.page is .Of(.Namespaces) { "" } else { where_to }
             v.text_untrusted("No ${page_label(s.page)}$inside.", pen(th.title))
             v.text("Press : to look at something else.", pen(th.quiet))
@@ -391,7 +395,7 @@ priv fn draw_details(s: State, height: u64, mut v: tui.View<Msg>) {
             if s.table.columns[c] == "NAME" || s.table.columns[c] == "LABELS" { continue }
             used += draw_field(s.table.columns[c], s.table.rows[row].cells[c], room - used, mut v)
         }
-        if s.metrics.of(s.entries[i].name) is .Some(vitals) {
+        if s.metrics.of(measured_name(s.entries[i].ns, s.entries[i].name)) is .Some(vitals) {
             if shows_pods(s) && used + 6 < room {
                 v.text(" ")
                 v.text("Vitals", strong(th.accent))

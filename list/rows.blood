@@ -39,6 +39,8 @@ pub struct Entry {
     /// Its index in `Table.rows`.
     row: u64
     name: str
+    /// Only known where several namespaces are listed.
+    ns: Option<id.Namespace>
     app: Option<id.AppName>
     condition: Option<Condition>
     replicas: Option<Replicas>
@@ -246,9 +248,11 @@ pub fn read_entries(table: Table, resource: Option<Resource>) -> Vec<Entry> {
     let restarts_at = column_index(table, "RESTARTS")
     let age_at = column_index(table, "AGE")
     let labels_at = column_index(table, "LABELS")
+    let namespaced = table.is_namespaced()
     let entries: Vec<Entry> = Vec.with_capacity(table.rows.len())
     for i in 0..table.rows.len() {
         let name = cell_at(table.rows[i], name_at) ?? ""
+        let ns: Option<id.Namespace> = if namespaced { (try id.Namespace.parse(table.rows[i].cells[0])).ok() } else { .None }
         let replicas: Option<Replicas> = match cell_at(table.rows[i], ready_at) {
             .Some(text) => read_replicas(text),
             .None => .None,
@@ -272,15 +276,23 @@ pub fn read_entries(table: Table, resource: Option<Resource>) -> Vec<Entry> {
             .Some(labels) => app_of(labels, name),
             .None => .None,
         }
-        entries.push(Entry { row: i, name, app, condition, replicas, restarts, age, cpu: Gauge.unknown(), memory: Gauge.unknown(), unlimited: false })
+        entries.push(Entry { row: i, name, ns, app, condition, replicas, restarts, age, cpu: Gauge.unknown(), memory: Gauge.unknown(), unlimited: false })
     }
     entries
+}
+
+/// What a pod is measured under.
+pub fn measured_name(ns: Option<id.Namespace>, name: str) -> str {
+    match ns {
+        .Some(own) => name_within(own.as_str(), name),
+        .None => name.clone(),
+    }
 }
 
 /// Adds what is known of each pod's use and limits.
 pub fn attach_metrics(mut entries: Vec<Entry>, metrics: Metrics) {
     for i in 0..entries.len() {
-        if metrics.pods.get_view(entries[i].name) is .Some(vitals) {
+        if metrics.pods.get_view(measured_name(entries[i].ns, entries[i].name)) is .Some(vitals) {
             entries[i].cpu = vitals.cpu()
             entries[i].memory = vitals.memory()
             entries[i].unlimited = vitals.specified && entries[i].memory.limit is .None

@@ -44,6 +44,7 @@ priv fn describe_list(req: ListRequest) -> str {
                 .PodsOf { workload, name } => "rows ${at(target.place)} pods of ${workload.kubectl()}/${name.as_str()}",
                 _ => "rows ${at(target.place)} ${target.resource.kubectl()}",
             },
+            .Everywhere { context, resource } => "rows ${context.as_str()} everywhere ${resource.kubectl()}",
         },
         .Stop => "pause",
     }
@@ -59,7 +60,7 @@ priv fn object(raw: str) -> id.ObjectName fails { std.Malformed } {
 
 priv fn selected_name(s: State) -> str {
     match s.selected {
-        .Some(.Object { name }) => name.as_str(),
+        .Some(.Object { ns: _, name }) => name.as_str(),
         .Some(.Context { name }) => name.as_str(),
         .Some(.Group { app }) => match app {
             .Some(name) => "group ${name.as_str()}",
@@ -726,7 +727,10 @@ priv fn vitals_sent(mut s: State) -> str {
     let out: Vec<str> = []
     for req in s.vitals_outbox {
         match req {
-            .Watch { place } => out.push("watch ${at(place)}"),
+            .Watch { reach } => out.push(match reach {
+                .Within { place } => "watch ${at(place)}",
+                .Everywhere { context } => "watch ${context.as_str()} everywhere",
+            }),
             .Stop => out.push("stop"),
         }
     }
@@ -755,9 +759,9 @@ priv fn use_of(pod: str, memory: str) -> Vec<Usage> {
 
 test "measurements of another place are ignored, and do not carry over" {
     let s = opened("api-1 api-2")?
-    apply(mut s, .Usage { place: place_of("c1", "other")?, usage: use_of("api-1", "5Mi") })
+    apply(mut s, .Usage { reach: .Within { place: place_of("c1", "other")? }, usage: use_of("api-1", "5Mi") })
     assert s.metrics.of("api-1") is .None
-    apply(mut s, .Usage { place: place_of("c1", "shop")?, usage: use_of("api-1", "5Mi") })
+    apply(mut s, .Usage { reach: .Within { place: place_of("c1", "shop")? }, usage: use_of("api-1", "5Mi") })
     assert s.metrics.of("api-1") is .Some(_)
     let _ = press(mut s, ':')
     type_text(mut s, "ns other")
@@ -768,7 +772,7 @@ test "measurements of another place are ignored, and do not carry over" {
 test "pods sort by memory with the largest first" {
     let s = opened("api-1 api-2 api-3")?
     let text = "POD     NAME   CPU(cores)   MEMORY(bytes)\napi-1   app    1m           900Mi\napi-2   app    1m           2000Mi\n"
-    apply(mut s, .Usage { place: place_of("c1", "shop")?, usage: parse_usage(text) })
+    apply(mut s, .Usage { reach: .Within { place: place_of("c1", "shop")? }, usage: parse_usage(text) })
     let _ = press(mut s, 'o')
     type_text(mut s, "memory")
     let _ = press(mut s, terminal.KEY_ENTER)
@@ -784,8 +788,8 @@ test "pods close to their memory limit, or without one, can be filtered for" {
     s.narrowing.toggle_filter(.NoMemoryLimit)
     rearrange(mut s)
     assert s.lines.is_empty()
-    apply(mut s, .Specs { place: place_of("c1", "shop")?, specs: parse_specs(specs) })
-    apply(mut s, .Usage { place: place_of("c1", "shop")?, usage: use_of("api-1", "900Mi") })
+    apply(mut s, .Specs { reach: .Within { place: place_of("c1", "shop")? }, specs: parse_specs(specs) })
+    apply(mut s, .Usage { reach: .Within { place: place_of("c1", "shop")? }, usage: use_of("api-1", "900Mi") })
     assert s.lines.len() == 1 && selected_name(s) == "api-2"
     s.narrowing.toggle_filter(.NoMemoryLimit)
     let _ = press(mut s, 'f')

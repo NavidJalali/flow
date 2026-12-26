@@ -1,0 +1,50 @@
+/// Copying the name of a row, which the list may have no room to show whole.
+namespace flow
+
+pub enum Clipboard {
+    /// A program that copies what it reads.
+    Program { name: str }
+    /// The terminal copies it (OSC 52), on the machine the user sits at.
+    Terminal { mux: terminal.Mux }
+}
+
+/// Over SSH, a Mac's own clipboard is not the user's.
+pub fn clipboard_for(caps: terminal.Caps, mac: bool) -> Clipboard {
+    if mac && !caps.remote { .Program { name: "pbcopy" } } else { .Terminal { mux: caps.mux } }
+}
+
+priv fn pipe_into(args: Vec<str>, text: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let child = std.sys.spawn_stdin(std.sys.argv_command(args))?
+    try { child.write_all(text)? } catch {
+        std.sys.IoError { kind, path } => {
+            child.abort()
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    let output = child.close()?
+    if went_wrong(output.status) { fail std.sys.Nonzero { output } }
+}
+
+/// Copies what `Y` asked for, if anything, and says how it went.
+pub fn copy_name(mut s: State, to: Clipboard) needs { std.sys.Process, std.sys.Stdio } {
+    let name = match std.mem.replace(mut s.to_copy, .None) {
+        .Some(row) => row_label(row),
+        .None => return,
+    }
+    s.notice = match to {
+        .Program { name: program } => try {
+            pipe_into(owned([program.clone()]), name)?
+            .Success { text: "Copied $name" }
+        } catch {
+            std.sys.IoError { .. } => .Problem { text: "Could not copy: $program did not run" },
+            std.sys.Nonzero { .. } => .Problem { text: "Could not copy: $program failed" },
+        },
+        // Terminals do not say whether they did.
+        .Terminal { mux } => try {
+            std.sys.Stdio.write_out(terminal.clip_seq_for(name, mux))?
+            .Success { text: "Asked the terminal to copy $name" }
+        } catch {
+            std.sys.IoError { .. } => .Problem { text: "Could not reach the terminal to copy" },
+        },
+    }
+}

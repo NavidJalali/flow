@@ -124,6 +124,7 @@ priv fn run() -> u8 needs {
     let types_kubectl = Kubectl { program }
     // Mouse tracking stays off so that names and manifests can be selected and copied.
     let config = tui.RunConfig { title: "🩸 flow", mouse: false }
+    let clipboard = clipboard_for(terminal.caps_from_env(), std.os.target() is .MacOs)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let waker = wake.waker()
@@ -184,7 +185,9 @@ priv fn run() -> u8 needs {
                         on_paste(mut s, text)
                         return .Redraw
                     }
-                    handle_event(mut s, ev, requests, list_requests, log_requests, vitals_requests, forward_requests, rollout_requests, file.clone())
+                    let action = handle_event(mut s, ev, requests, list_requests, log_requests, vitals_requests, forward_requests, rollout_requests, file.clone())
+                    copy_name(mut s, clipboard)
+                    action
                 },
             )
             if status != 0 { break }

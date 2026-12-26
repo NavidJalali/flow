@@ -19,6 +19,8 @@ pub fn MenuKind.ticks(kind: MenuKind) -> bool { kind == MenuKind.Filters || kind
 
 pub enum Choice {
     Go { page: Page }
+    /// Lists every namespace at once.
+    Everywhere
     Narrow { filter: Filter }
     NarrowLog { level: Level }
     SortOn { by: SortBy }
@@ -117,6 +119,8 @@ pub fn palette_menu(discovery: Discovery) -> Menu {
         }
     }
     items.push(page_item("namespaces", "Cluster", "ns namespace", .Of { resource: .Namespaces }))
+    // In one word, since a space means a command.
+    items.push(MenuItem { label: "all-namespaces", note: "Cluster", aliases: owned(["all"]), ticked: false, choice: .Everywhere })
     items.push(page_item("contexts", "Kubeconfig", "ctx context", .Contexts))
     let hint = match discovery {
         .Asked { .. } => "Asking the cluster for its other types…",
@@ -146,6 +150,14 @@ pub fn refreshed_palette(old: Menu, discovery: Discovery) -> Menu {
     let menu = palette_menu(discovery)
     menu.query = old.query.clone()
     if old.cursor == 0 { return menu }
+    if old.choice() is .Some(.Everywhere) {
+        let shown = menu.shown()
+        for i in 0..shown.len() {
+            if shown[i] is .Known { item } {
+                if menu.items[item].choice is .Everywhere { menu.cursor = i }
+            }
+        }
+    }
     if old.choice() is .Some(.Go { page: picked }) {
         let shown = menu.shown()
         for i in 0..shown.len() {
@@ -357,6 +369,7 @@ pub fn actions_for(page: Page, on: RowKey, deletable: bool) -> Vec<Action> {
     let actions: Vec<Action> = []
     if on is .Context { .. } {
         actions.push(action(terminal.KEY_ENTER, "enter", "Use"))
+        actions.push(action('Y', "Y", "Copy name"))
         return actions
     }
     if on is .Group { .. } {
@@ -372,6 +385,7 @@ pub fn actions_for(page: Page, on: RowKey, deletable: bool) -> Vec<Action> {
         actions.push(action('y', "y", "YAML"))
         actions.push(action('e', "e", "Edit"))
         actions.push(action('D', "D", "Describe"))
+        actions.push(action('Y', "Y", "Copy name"))
         if resource.forwardable() is .Some(_) { actions.push(action('p', "p", "Forward")) }
         if resource.workload() is .Some(_) {
             actions.push(action('h', "h", "History"))
@@ -388,7 +402,7 @@ pub fn actions_for(page: Page, on: RowKey, deletable: bool) -> Vec<Action> {
 priv fn row_label(on: RowKey) -> str {
     match on {
         .Context { name } => name.as_str(),
-        .Object { name } => name.as_str(),
+        .Object { ns: _, name } => name.as_str(),
         .Group { app } => match app {
             .Some(name) => name.as_str(),
             .None => "Other",

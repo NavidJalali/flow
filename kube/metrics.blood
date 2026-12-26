@@ -52,12 +52,14 @@ pub struct PodVitals {
     specified: bool
 }
 
+/// `name` starts with the namespace where several are measured.
 pub struct NamedPod {
     name: str
     vitals: PodVitals
 }
 
-/// Everything known about the pods of one place.
+/// Everything known about the pods of one place, or of all namespaces, where the
+/// namespace is part of the name.
 pub struct Metrics {
     pods: Map<str, PodVitals>
     /// Why use or limits could not be read, if so.
@@ -304,6 +306,7 @@ pub fn parse_usage(text: str) -> Vec<Usage> {
     for row in table.rows {
         let pod = cell_at(row, pod_at) ?? ""
         if pod.is_empty() { continue }
+        if table.is_namespaced() { pod = name_within(row.cells[0], pod) }
         out.push(Usage {
             pod,
             container: cell_at(row, name_at) ?? "",
@@ -428,14 +431,16 @@ pub fn spark(values: Vec<u64>, ceiling: u64, width: u64) -> str {
     out
 }
 
-pub fn usage_args(place: Place) -> Vec<str> { place_args(place, ["top", "pods", "--containers"]) }
+pub fn usage_args(reach: Reach) -> Vec<str> { reach_args(reach, ["top", "pods", "--containers"]) }
 
 /// Only the few fields that are shown, so that a pod's environment is never
 /// printed. The server still reads whole pods.
-pub fn specs_args(place: Place) -> Vec<str> {
+pub fn specs_args(reach: Reach) -> Vec<str> {
     let amounts = r#"{"\t"}{.resources.requests.cpu}{"\t"}{.resources.requests.memory}{"\t"}{.resources.limits.cpu}{"\t"}{.resources.limits.memory}{"\t"}{.resources.requests.ephemeral-storage}{"\t"}{.resources.limits.ephemeral-storage}{"\n"}{end}"#
     let state = r#"{"S\t"}{.name}{"\t"}{.restartCount}{"\t"}{.lastState.terminated.reason}{"\t"}{.lastState.terminated.exitCode}{"\t"}{.lastState.terminated.finishedAt}{"\n"}{end}"#
-    let path = r#"jsonpath={range .items[*]}{"P\t"}{.metadata.name}{"\n"}"#
+    let path = r#"jsonpath={range .items[*]}{"P\t"}"#
+    if reach is .Everywhere { .. } { path.push(r#"{.metadata.namespace}{"/"}"#) }
+    path.push(r#"{.metadata.name}{"\n"}"#)
     path.push(r#"{range .spec.containers[*]}{"C\t"}{.name}"#)
     path.push(amounts)
     path.push(r#"{range .spec.initContainers[*]}{"I\t"}{.name}{"\t"}{.restartPolicy}"#)
@@ -445,5 +450,5 @@ pub fn specs_args(place: Place) -> Vec<str> {
     path.push("{range .status.initContainerStatuses[*]}")
     path.push(state)
     path.push(r#"{range .spec.volumes[*]}{"V\t"}{.persistentVolumeClaim.claimName}{"\n"}{end}{end}"#)
-    place_args(place, ["get", "pods", "-o", path])
+    reach_args(reach, ["get", "pods", "-o", path])
 }

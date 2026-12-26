@@ -45,7 +45,7 @@ priv fn on_vitals_key(mut s: State, code: u32) {
     if code == terminal.KEY_ESCAPE || code == 'q' || code == 'v' {
         s.mode = .List
     } else if code == terminal.KEY_ENTER {
-        if s.place is .Some(place) {
+        if s.subject is .Some(place) {
             if s.vitals_name is .Some(name) { open_logs(mut s, place.clone(), name.clone()) }
         }
     } else if code == 'j' || code == terminal.KEY_DOWN {

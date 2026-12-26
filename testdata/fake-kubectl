@@ -23,6 +23,36 @@ TABLE
     echo 'error: unable to retrieve the complete list of server APIs: metrics.k8s.io/v1beta1' >&2
     exit 1 ;;
 *" api-resources --verbs=list -o wide") echo "Unable to connect to the server: demo outage" >&2; exit 1 ;;
+"--context demo-a --request-timeout=15s get pods --show-labels --all-namespaces")
+    cat <<'TABLE'
+NAMESPACE   NAME             READY   STATUS             RESTARTS       AGE   LABELS
+billing     api-7d9f-2xkqp   1/1     Running            0              9d    app=api,pod-template-hash=7d9f
+shop        api-7d9f-2xkqp   2/2     Running            0              3d    app=api,pod-template-hash=7d9f
+shop        api-7d9f-9mztr   1/2     CrashLoopBackOff   14 (15m ago)   3d    app=api,pod-template-hash=7d9f
+TABLE
+    ;;
+"--context demo-a get pods --show-labels --all-namespaces --watch --output-watch-events")
+    cat <<'TABLE'
+EVENT      NAMESPACE   NAME             READY   STATUS             RESTARTS       AGE   LABELS
+ADDED      billing     api-7d9f-2xkqp   1/1     Running            0              9d    app=api,pod-template-hash=7d9f
+ADDED      shop        api-7d9f-2xkqp   2/2     Running            0              3d    app=api,pod-template-hash=7d9f
+ADDED      shop        api-7d9f-9mztr   1/2     CrashLoopBackOff   14 (15m ago)   3d    app=api,pod-template-hash=7d9f
+TABLE
+    [ -n "$FLOW_FAKE_HOLD" ] && exec sleep "$FLOW_FAKE_HOLD"
+    exit 0 ;;
+*"get deployments --all-namespaces")
+    printf 'NAMESPACE   NAME   READY   UP-TO-DATE   AVAILABLE   AGE\nbilling     api    1/1     1            1           9d\nshop        api    2/3     3            2           40d\n' ;;
+*"top pods --containers --all-namespaces")
+    cat <<'TABLE'
+NAMESPACE   POD              NAME    CPU(cores)   MEMORY(bytes)
+billing     api-7d9f-2xkqp   app     90m          120Mi
+shop        api-7d9f-2xkqp   app     210m         490Mi
+shop        api-7d9f-2xkqp   proxy   12m          40Mi
+TABLE
+    ;;
+*"get pods -o jsonpath={range"*" --all-namespaces")
+    printf 'P\tbilling/api-7d9f-2xkqp\nC\tapp\t100m\t128Mi\t200m\t256Mi\t\t\nS\tapp\t0\t\t\t\n'
+    printf 'P\tshop/api-7d9f-2xkqp\nC\tapp\t100m\t256Mi\t500m\t512Mi\t\t2Gi\nC\tproxy\t10m\t32Mi\t100m\t128Mi\t\t\nS\tapp\t0\t\t\t\nS\tproxy\t0\t\t\t\n' ;;
 *"get serviceaccounts")
     printf 'NAME       SECRETS   AGE\ndefault    0         400d\napi        0         40d\nreporter   1         12d\n' ;;
 *"get namespaces")

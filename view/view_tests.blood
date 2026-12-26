@@ -537,8 +537,8 @@ priv const POD_SPECS: str = "P\tapi-1\nC\tapp\t100m\t256Mi\t500m\t512Mi\t\t2Gi\n
 
 priv fn measured() -> State fails { std.Malformed } {
     let s = showing('1', PODS)?
-    apply(mut s, .Specs { place: place()?, specs: parse_specs(POD_SPECS) })
-    apply(mut s, .Usage { place: place()?, usage: parse_usage(POD_USE) })
+    apply(mut s, .Specs { reach: .Within { place: place()? }, specs: parse_specs(POD_SPECS) })
+    apply(mut s, .Usage { reach: .Within { place: place()? }, usage: parse_usage(POD_USE) })
     s
 }
 
@@ -602,7 +602,7 @@ test "a missing limit is said, and not mistaken for one not read yet" {
 
 test "failing to measure says why" {
     let s = showing('1', PODS)?
-    apply(mut s, .MetricsFailed { place: place()?, usage: true, error: "error: Metrics API not available" })
+    apply(mut s, .MetricsFailed { reach: .Within { place: place()? }, usage: true, error: "error: Metrics API not available" })
     let _ = on_key(mut s, 'v', 0)
     assert drawn(mut s, 110, 30).contains("Metrics API not available")
 }
@@ -625,10 +625,62 @@ test "the side panel has the vitals of the selected pod" {
 test "vitals fit any size and pass no control sequences on" {
     let hostile = "x\u{1b}]0;pwned\u{7}y"
     let s = showing('1', PODS)?
-    apply(mut s, .Specs { place: place()?, specs: parse_specs("P\tapi-1\nC\t$hostile\t1\t1Gi\t1\t1Gi\t\t\nS\t$hostile\t3\t$hostile\t$hostile\t$hostile\nV\t$hostile\n") })
-    apply(mut s, .MetricsFailed { place: place()?, usage: true, error: hostile })
+    apply(mut s, .Specs { reach: .Within { place: place()? }, specs: parse_specs("P\tapi-1\nC\t$hostile\t1\t1Gi\t1\t1Gi\t\t\nS\t$hostile\t3\t$hostile\t$hostile\t$hostile\nV\t$hostile\n") })
+    apply(mut s, .MetricsFailed { reach: .Within { place: place()? }, usage: true, error: hostile })
     let _ = on_key(mut s, 'v', 0)
     for size in [(150u16, 40u16), (60u16, 12u16), (24u16, 8u16), (3u16, 3u16), (1u16, 1u16)] {
         assert !drawn(mut s, size.0, size.1).ansi_str().contains("\u{1b}]0;pwned")
     }
+}
+
+priv const EVERY_POD_SEEN: str = "NAMESPACE   NAME    READY   STATUS    RESTARTS   AGE   LABELS\nshop        api-1   1/1     Running   0          3d    app=api\nteam-a      api-1   1/1     Running   0          3d    app=api\n"
+
+priv fn showing_everywhere(text: str) -> State fails { std.Malformed } {
+    let s = showing('1', PODS)?
+    let _ = on_key(mut s, '0', 0)
+    if s.listing() is .Some(listing) { apply(mut s, .Rows { listing: listing.clone(), table: parse_table(text) }) }
+    s
+}
+
+test "a list of every namespace says so, and which one each row is in" {
+    let s = showing_everywhere(EVERY_POD_SEEN)?
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("prod-eu › All namespaces › Pods")
+    assert app.row(3).contains("NAME ↑") && app.row(3).contains("NAMESPACE")
+    assert app.row(4).contains("api-1") && app.row(4).contains("shop")
+    assert app.row(5).contains("team-a")
+    let _ = on_key(mut s, 'G', 0)
+    let _ = on_key(mut s, terminal.KEY_ENTER, 0)
+    render(mut s, mut app)
+    assert app.contains("prod-eu › team-a › Pods › api-1 › Logs")
+}
+
+test "deleting from a list of every namespace names the row's own" {
+    let s = showing_everywhere(EVERY_POD_SEEN)?
+    let _ = on_key(mut s, 'G', 0)
+    let _ = on_key(mut s, 'd', 0)
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("Delete pod api-1?") && app.contains("namespace team-a")
+}
+
+test "vitals are of the pod in the right namespace" {
+    let s = showing_everywhere(EVERY_POD_SEEN)?
+    let _ = on_key(mut s, 'G', 0)
+    let reach: Reach = .Everywhere { context: place()?.context.clone() }
+    apply(mut s, .Usage { reach, usage: parse_usage("NAMESPACE   POD     NAME    CPU(cores)   MEMORY(bytes)\nshop        api-1   wrong   1m           5Mi\nteam-a      api-1   right   1m           7Mi\n") })
+    let _ = on_key(mut s, 'v', 0)
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("right") && !app.contains("wrong")
+}
+
+test "who may not list every namespace is told the way back" {
+    let s = showing('1', PODS)?
+    let _ = on_key(mut s, '0', 0)
+    if s.listing() is .Some(listing) { apply(mut s, .RowsFailed { listing: listing.clone(), error: "pods is forbidden" }) }
+    let app = screen_app()
+    render(mut s, mut app)
+    assert app.contains("pods is forbidden") && app.contains("press 0 to list only billing")
 }

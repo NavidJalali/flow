@@ -1,0 +1,185 @@
+namespace flow
+
+priv const EVERY_POD: str = "NAMESPACE   NAME    READY   STATUS    RESTARTS   AGE   LABELS\nbilling     api-1   1/1     Running   0          3d    app=api\nshop        api-1   1/1     Running   0          3d    app=api\nshop        web-1   1/1     Running   0          3d    app=web\n"
+priv const EVERY_DEPLOYMENT: str = "NAMESPACE   NAME   READY   UP-TO-DATE   AVAILABLE   AGE\nbilling     api    1/1     1            1           3d\nshop        api    1/1     1            1           3d\n"
+
+priv fn text_arrives(mut s: State, text: str) {
+    if s.listing() is .Some(listing) {
+        apply(mut s, .Rows { listing: listing.clone(), table: parse_table(text) })
+    }
+}
+
+/// Every pod there is, with the one in billing selected. The namespace in use is shop.
+priv fn everywhere() -> State fails { std.Malformed } {
+    let s = opened("api-1 web-1")?
+    let _ = press(mut s, 'j')
+    let _ = press(mut s, '0')
+    text_arrives(mut s, EVERY_POD)
+    let _ = press(mut s, 'g')
+    let _ = sent(mut s)
+    s
+}
+
+priv fn selected_in(s: State) -> str {
+    match s.selected {
+        .Some(.Object { ns, name }) => match ns {
+            .Some(own) => "${own.as_str()}/${name.as_str()}",
+            .None => name.as_str(),
+        },
+        _ => "",
+    }
+}
+
+test "0 lists every namespace, and again only the one in use" {
+    let s = opened("api-1")?
+    let _ = press(mut s, '0')
+    assert sent(mut s) == "rows c1 everywhere pods"
+    let _ = press(mut s, '2')
+    assert sent(mut s) == "rows c1 everywhere deployments"
+    let _ = press(mut s, '0')
+    assert sent(mut s) == "rows c1 shop deployments"
+}
+
+test "0 on the namespaces goes to the pods of all of them" {
+    let s = opened("api-1")?
+    let _ = press(mut s, 'n')
+    let _ = sent(mut s)
+    let _ = press(mut s, '0')
+    assert sent(mut s) == "rows c1 everywhere pods"
+    let _ = press(mut s, 'n')
+    assert sent(mut s) == "rows c1 shop namespaces"
+    let _ = press(mut s, '0')
+    assert sent(mut s) == "rows c1 everywhere pods"
+}
+
+test "nothing is listed everywhere before a context is open" {
+    let s = State.new()
+    let _ = sent(mut s)
+    let _ = press(mut s, '0')
+    assert sent(mut s) == ""
+}
+
+test "the palette can list every namespace too" {
+    let s = opened("api-1")?
+    let _ = press(mut s, ':')
+    type_text(mut s, "all")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "rows c1 everywhere pods"
+}
+
+test "choosing a namespace or context ends listing every one" {
+    let s = everywhere()?
+    let _ = press(mut s, ':')
+    type_text(mut s, "ns billing")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "rows c1 billing pods"
+    let other = everywhere()?
+    let _ = press(mut other, 'c')
+    feed(mut other, "c2")
+    let _ = press(mut other, terminal.KEY_ENTER)
+    apply(mut other, .Opened { place: place_of("c2", "shop")? })
+    let _ = sent(mut other)
+    let _ = press(mut other, '1')
+    assert sent(mut other) == "rows c2 shop pods"
+}
+
+test "the selection follows its object, not another of the same name" {
+    let s = everywhere()?
+    assert selected_in(s) == "billing/api-1"
+    let _ = press(mut s, 'j')
+    assert selected_in(s) == "shop/api-1"
+    text_arrives(mut s, EVERY_POD.replace("shop        web-1", "extra       api-1"))
+    assert selected_in(s) == "shop/api-1"
+}
+
+test "the selection is kept when going to every namespace and back" {
+    let s = opened("api-1 web-1")?
+    let _ = press(mut s, 'j')
+    let _ = press(mut s, '0')
+    text_arrives(mut s, EVERY_POD)
+    assert selected_in(s) == "shop/web-1"
+    let _ = press(mut s, '0')
+    feed(mut s, "api-1 web-1")
+    assert selected_in(s) == "web-1"
+    let far = everywhere()?
+    let _ = press(mut far, '0')
+    assert far.selected is .None
+}
+
+test "an object is acted on in its own namespace" {
+    let s = everywhere()?
+    let _ = press(mut s, 'd')
+    assert sent(mut s) == "standing c1 billing pods api-1"
+    apply(mut s, .Standing { target: Target { place: place_of("c1", "billing")?, resource: .Pods }, name: object("api-1")?, standing: Standing.unknown() })
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "delete c1 billing pods api-1"
+    let _ = press(mut s, 's')
+    assert sent(mut s) == "containers c1 billing api-1"
+}
+
+test "a workload is changed, exposed and opened in its own namespace" {
+    let s = everywhere()?
+    let _ = press(mut s, '2')
+    text_arrives(mut s, EVERY_DEPLOYMENT)
+    let _ = press(mut s, 'g')
+    let _ = sent(mut s)
+    let _ = press(mut s, 'r')
+    let _ = press(mut s, 'y')
+    assert sent(mut s) == "restart c1 billing deployments api"
+    let _ = press(mut s, 'x')
+    if s.create is .Some(form) { assert form.place.ns.as_str() == "billing" } else { assert false }
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "rows c1 billing pods of deployments/api"
+    feed(mut s, "api-1")
+    let _ = press(mut s, 'd')
+    assert sent(mut s) == "standing c1 billing pods api-1"
+    let _ = press(mut s, 'n')
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert sent(mut s) == "rows c1 everywhere deployments"
+    text_arrives(mut s, EVERY_DEPLOYMENT)
+    assert selected_in(s) == "billing/api"
+}
+
+test "logs and manifests are read from the object's own namespace" {
+    let s = everywhere()?
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "containers c1 billing api-1; pause"
+    match s.log_outbox[s.log_outbox.len() - 1] {
+        .Read { session: _, source } => assert source.place.ns.as_str() == "billing",
+        _ => assert false,
+    }
+    // The other run is of the same pod.
+    let _ = press(mut s, 'p')
+    match s.log_outbox[s.log_outbox.len() - 1] {
+        .Read { session: _, source } => assert source.place.ns.as_str() == "billing",
+        _ => assert false,
+    }
+    let _ = press(mut s, 'q')
+    let _ = press(mut s, 'y')
+    apply(mut s, .Yaml { target: Target { place: place_of("c1", "shop")?, resource: .Pods }, name: object("api-1")?, text: "wrong: 1\n" })
+    assert s.yaml_lines.is_empty()
+    apply(mut s, .Yaml { target: Target { place: place_of("c1", "billing")?, resource: .Pods }, name: object("api-1")?, text: "right: 1\n" })
+    assert s.yaml_lines.len() == 1
+}
+
+test "what the cluster has outside namespaces is listed as before" {
+    let s = everywhere()?
+    let _ = press(mut s, ':')
+    type_text(mut s, "nodes")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert sent(mut s) == "rows c1 everywhere nodes"
+    text_arrives(mut s, "NAME     STATUS\nnode-1   Ready\n")
+    assert selected_in(s) == "node-1"
+}
+
+test "pods of the same name are measured apart" {
+    let s = everywhere()?
+    assert vitals_sent(mut s) == "watch c1 shop; watch c1 everywhere"
+    let reach: Reach = .Everywhere { context: id.ContextName.parse("c1")? }
+    let text = "NAMESPACE   POD     NAME   CPU(cores)   MEMORY(bytes)\nbilling     api-1   app    1m           5Mi\nshop        api-1   app    1m           7Mi\n"
+    apply(mut s, .Usage { reach, usage: parse_usage(text) })
+    assert (s.entries[0].memory.used ?? 0) == 5 * 1048576
+    assert (s.entries[1].memory.used ?? 0) == 7 * 1048576
+    assert s.entries[2].memory.used is .None
+}

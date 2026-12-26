@@ -3,7 +3,7 @@
 namespace flow
 
 pub enum VitalsRequest {
-    Watch { place: Place }
+    Watch { reach: Reach }
     Stop
 }
 
@@ -14,26 +14,35 @@ const MEASURE_NS: u64 = 15_000_000_000
 /// many times longer than other calls. Each request still has its own limit.
 const SPECS_LIMIT_NS: u64 = 60_000_000_000
 
-priv fn measure_usage(kubectl: Kubectl, place: Place) -> Msg needs { std.sys.Process } {
-    try { Msg.Usage { place: place.clone(), usage: parse_usage(capture(kubectl, usage_args(place))?) } } catch {
-        KubectlError { message } => .MetricsFailed { place: place.clone(), usage: true, error: message },
+/// Limits hardly change, and reading every pod of a cluster is a lot to ask of it,
+/// so that is only done each time use has been measured this often.
+const ROUNDS_PER_SPECS: u64 = 4
+
+priv fn wants_specs(reach: Reach, round: u64) -> bool {
+    reach is .Within { .. } || round % ROUNDS_PER_SPECS == 0
+}
+
+priv fn measure_usage(kubectl: Kubectl, reach: Reach) -> Msg needs { std.sys.Process } {
+    try { Msg.Usage { reach: reach.clone(), usage: parse_usage(capture(kubectl, usage_args(reach))?) } } catch {
+        KubectlError { message } => .MetricsFailed { reach: reach.clone(), usage: true, error: message },
     }
 }
 
-priv fn measure_specs(kubectl: Kubectl, place: Place) -> Msg needs { std.sys.Process } {
-    try { Msg.Specs { place: place.clone(), specs: parse_specs(capture_within(kubectl, specs_args(place), SPECS_LIMIT_NS)?) } } catch {
-        KubectlError { message } => .MetricsFailed { place: place.clone(), usage: false, error: message },
+priv fn measure_specs(kubectl: Kubectl, reach: Reach) -> Msg needs { std.sys.Process } {
+    try { Msg.Specs { reach: reach.clone(), specs: parse_specs(capture_within(kubectl, specs_args(reach), SPECS_LIMIT_NS)?) } } catch {
+        KubectlError { message } => .MetricsFailed { reach: reach.clone(), usage: false, error: message },
     }
 }
 
-/// Measures the watched place again and again, until the channel closes.
+/// Measures what is watched again and again, until the channel closes.
 pub fn collect(
     kubectl: Kubectl,
     requests: std.sync.Channel<VitalsRequest>,
     results: std.sync.Channel<Msg>,
     waker: terminal.Waker,
 ) needs { std.sys.Process, terminal.TermWakeSys } {
-    let watched: Option<Place> = .None
+    let watched: Option<Reach> = .None
+    let round: u64 = 0
     loop {
         match requests.recv_timeout(MEASURE_NS) {
             .Ok(first) => {
@@ -46,18 +55,20 @@ pub fn collect(
                     }
                 }
                 watched = match last {
-                    .Watch { place } => .Some(place.clone()),
+                    .Watch { reach } => .Some(reach.clone()),
                     .Stop => .None,
                 }
+                round = 0
             }
             .Err(.Timeout) => {}
             .Err(.Closed) => break,
         }
-        if watched is .Some(place) {
+        if watched is .Some(reach) {
             // Use is quick to read, so it is shown without waiting for the specs.
-            deliver(results, waker, measure_usage(kubectl, place))
+            deliver(results, waker, measure_usage(kubectl, reach))
             if requests.is_closed() { break }
-            deliver(results, waker, measure_specs(kubectl, place))
+            if wants_specs(reach, round) { deliver(results, waker, measure_specs(kubectl, reach)) }
+            round += 1
         }
     }
 }

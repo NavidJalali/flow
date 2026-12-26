@@ -12,7 +12,7 @@ priv fn read_shown_log(mut s: State, place: Place) {
 /// The lines of the log left behind belong to an older session, so they are
 /// ignored, and the thread that sends them stops when it is asked for this one.
 priv fn turn_log(mut s: State, container: Option<id.ContainerName>, run: Run) {
-    if s.place is .Some(place) {
+    if s.subject is .Some(place) {
         let here = place.clone()
         s.log.turn_to(container, run)
         read_shown_log(mut s, here)
@@ -20,7 +20,7 @@ priv fn turn_log(mut s: State, container: Option<id.ContainerName>, run: Run) {
 }
 
 priv fn ask_containers(mut s: State) {
-    if s.place is .Some(place) {
+    if s.subject is .Some(place) {
         if s.log.name is .Some(name) { s.outbox.push(.Containers { place: place.clone(), name: name.clone() }) }
     }
 }

@@ -123,6 +123,7 @@ priv fn choose(mut s: State, choice: Choice) {
     close_menu(mut s)
     match choice {
         .Go { page } => go_to(mut s, page.clone()),
+        .Everywhere => list_everywhere(mut s),
         .SortOn { by } => {
             s.narrowing.sort_by(by.clone())
             rearrange(mut s)

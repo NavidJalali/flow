@@ -4,6 +4,8 @@ namespace flow
 @derive(std.Eq, Copy)
 pub enum Column {
     Name
+    /// Where several are listed.
+    Namespace
     App
     Health
     Ready
@@ -47,6 +49,7 @@ pub fn text_width(text: str) -> u64 { ui.tokens.str_width_with(text, .Unicode) }
 pub fn column_title(table: Table, column: Column) -> str {
     match column {
         .Name => "NAME",
+        .Namespace => "NAMESPACE",
         .App => "APP",
         .Health => "HEALTH",
         .Ready => "READY",
@@ -61,6 +64,7 @@ pub fn column_title(table: Table, column: Column) -> str {
 pub fn sort_of(table: Table, column: Column) -> SortBy {
     match column {
         .Name => .Name,
+        .Namespace => .Column { title: "NAMESPACE" },
         .App => .App,
         .Health => .Health,
         .Ready => .Ready,
@@ -117,6 +121,7 @@ priv fn gauge_text(g: Gauge, show: |u64| -> str) -> str {
 pub fn cell_text(table: Table, entry: Entry, column: Column) -> str {
     match column {
         .Name => entry.name.clone(),
+        .Namespace => table.rows[entry.row].cells[0].clone(),
         .App => match entry.app {
             .Some(app) => app.as_str(),
             .None => "–",
@@ -168,16 +173,21 @@ priv fn columns_of(table: Table, resource: Option<Resource>) -> Vec<Column> {
         .None => true,
     }
     if !known {
+        let namespaced = table.is_namespaced()
         for i in 0..table.columns.len() {
+            if i == 0 && namespaced { continue }
             let title = table.columns[i].clone()
             if title == "NAME" { columns.push(.Name) }
             else if title == "AGE" { columns.push(.Age) }
             else if title != "LABELS" { columns.push(.Other { index: i }) }
+            // The first column is the one that can give way.
+            if i == 1 && namespaced { columns.push(.Namespace) }
         }
         return columns
     }
     if column_index(table, "NAME") is .None { return columns }
     columns.push(.Name)
+    if table.is_namespaced() { columns.push(.Namespace) }
     if column_index(table, "LABELS") is .Some(_) { columns.push(.App) }
     let is_workload = match resource {
         .Some(kind) => kind.workload().is_some(),
@@ -233,7 +243,8 @@ priv fn total_width(columns: Vec<Fitted>) -> u64 {
     total
 }
 
-/// How soon a column goes when there is no room; the health always stays.
+/// How soon a column goes when there is no room; the health always stays, and so
+/// does the namespace, without which names say too little.
 priv fn dispensable(column: Column) -> u64 {
     match column {
         .App => 7,
@@ -244,16 +255,19 @@ priv fn dispensable(column: Column) -> u64 {
         .Memory => 2,
         .Other { .. } => 1,
         .Name => 0,
+        .Namespace => 0,
         .Health => 0,
     }
 }
 
-/// Takes what is missing from the longest texts of a type flow does not know.
+/// Takes what is missing from the longest namespaces, and the longest texts of a
+/// type flow does not know.
 priv fn shorten_texts(mut fitted: Vec<Fitted>, available: u64) {
     while total_width(fitted) > available {
         let longest: u64 = 0
         for i in 1..fitted.len() {
-            if !(fitted[i].column is .Other { .. }) || fitted[i].width <= SHORTEST_TEXT { continue }
+            let is_text = fitted[i].column is .Other { .. } || fitted[i].column == Column.Namespace
+            if !is_text || fitted[i].width <= SHORTEST_TEXT { continue }
             if longest == 0 || fitted[i].width > fitted[longest].width { longest = i }
         }
         if longest == 0 { return }

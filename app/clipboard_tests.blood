@@ -1,0 +1,72 @@
+namespace flow
+
+priv fn to_copy(s: State) -> str {
+    match s.to_copy {
+        .Some(row) => row_label(row),
+        .None => "",
+    }
+}
+
+test "Y asks for the whole name to be copied, and only once" {
+    let long = "payments-api-with-a-rather-long-name-7d9f8b6c5d-x2x9q"
+    let s = opened("api")?
+    text_arrives(mut s, "NAME                                                    READY\n$long   1/1\n")
+    let _ = press(mut s, 'Y')
+    assert to_copy(s) == long
+    assert s.mode == Mode.List && sent(mut s) == ""
+    provide { std.sys.Host } { copy_name(mut s, .Program { name: "cat" }) }
+    assert s.to_copy is .None
+    if s.notice is .Success { text } { assert text == "Copied $long" } else { assert false }
+}
+
+test "contexts can be copied, headings cannot" {
+    let s = opened("api")?
+    let _ = press(mut s, 'c')
+    feed(mut s, "c1 c2")
+    let _ = press(mut s, 'Y')
+    assert to_copy(s) == "c1"
+    let grouped = two_apps()?
+    let _ = press(mut grouped, 'b')
+    let _ = press(mut grouped, 'g')
+    assert grouped.selected is .Some(.Group { .. })
+    let _ = press(mut grouped, 'Y')
+    assert grouped.to_copy is .None
+}
+
+test "the menu offers to copy the name" {
+    let s = opened("api")?
+    let _ = press(mut s, ' ')
+    assert open_labels(s).contains("Copy name")
+    let _ = press(mut s, 'Y')
+    assert s.mode == Mode.List && to_copy(s) == "api"
+}
+
+test "a clipboard program is given exactly the name" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("flow clipboard test")?
+        let file = std.path.join(folder.path(), "copied")
+        let piped: Option<()> = try pipe_into(owned(["sh", "-c", r#"cat > "$1""#, "sh", file.clone()]), "api-1")
+        let copied: Option<str> = try std.sys.Fs.read_text(file)
+        folder.close()?
+        assert piped.is_some() && copied == Option<str>.Some("api-1")
+    }
+}
+
+test "a clipboard program that fails or is not there is reported" {
+    provide { std.sys.Host } {
+        for name in ["false", "flow-no-such-program"] {
+            let s = opened("api")?
+            let _ = press(mut s, 'Y')
+            copy_name(mut s, .Program { name: name.clone() })
+            assert s.to_copy is .None && s.notice is .Problem { .. }
+        }
+    }
+}
+
+test "only a Mac the user sits at uses its own clipboard" {
+    let caps = terminal.caps_for("xterm-256color", "", .None, .None)
+    assert clipboard_for(caps, true) is .Program { .. }
+    assert clipboard_for(caps, false) is .Terminal { .. }
+    caps.remote = true
+    assert clipboard_for(caps, true) is .Terminal { .. }
+}

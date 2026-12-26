@@ -6,6 +6,7 @@ logins work as they are.
 ![Pods grouped by app, with their health, CPU, memory and restarts](docs/pods.png)
 
 - Browse, search and filter any resource type, live
+- See one namespace, or press `0` for all of them at once
 - Follow logs, with JSON and stack traces made readable
 - See a pod's CPU and memory against its limits (needs a metrics server)
 - Open a shell, forward ports, view YAML, describe

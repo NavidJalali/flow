@@ -17,6 +17,17 @@ priv fn strong(ink: tui.InkPen) -> tui.TextOptions {
     tui.TextOptions { foreground: ink.foreground, attributes: ink.attributes, bold: true }
 }
 
+/// The namespace of what is on screen, which for a list may be all of them.
+priv fn namespace_words(s: State) -> str {
+    let base = base_mode(s)
+    let is_open = is_log(base) || base == Mode.Yaml || base == Mode.Vitals || base == Mode.Describe || base == Mode.History || base == Mode.Edit
+    let shown = if is_open && s.subject is .Some(_) { s.subject.clone() } else if s.lists_everywhere() { return "All namespaces › " } else { s.ground() }
+    match shown {
+        .Some(place) => "${place.ns.as_str()} › ",
+        .None => "",
+    }
+}
+
 /// Where the user is, from the cluster down to the list.
 priv fn trail(s: State) -> str {
     if s.page is .Contexts { return "Contexts" }
@@ -26,7 +37,7 @@ priv fn trail(s: State) -> str {
     }
     if s.page is .Of { resource } {
         if resource is .Namespaces { return "${path}Namespaces" }
-        if s.place is .Some(place) { path.push("${place.ns.as_str()} › ") }
+        path.push(namespace_words(s))
         if resource is .PodsOf { workload, name } {
             path.push("${resource_title(workload.resource())} › ${name.as_str()} › ")
         }
@@ -271,6 +282,7 @@ priv fn hints_for(s: State) -> Vec<Hint> {
         hint(mut hints, "any key", "close")
     } else if s.mode == Mode.List {
         if enter_word(s) is .Some(word) { hint(mut hints, "enter", word) }
+        if s.page is .Of(.Namespaces) { hint(mut hints, "0", "all") }
         hint(mut hints, "/", "search")
         hint(mut hints, "f", "filter")
         hint(mut hints, "o", "sort")
@@ -424,7 +436,7 @@ priv fn draw_help(mut v: tui.View<Msg>) {
         "esc             undo the last of these, or go back",
         "enter           open: cluster, workload, pod logs",
         "p  c            in a log: previous run, container",
-        "space           everything the item can do",
+        "space  Y        actions for the item, copy its name",
         "v  y  D         vitals, YAML, describe with events",
         "s               open a shell in a pod",
         "p  P            forward a port, list the forwards",
@@ -432,10 +444,10 @@ priv fn draw_help(mut v: tui.View<Msg>) {
         "e  h  i         edit, history and rollback, change image",
         "r  s            restart, scale a workload",
         "u  esc          undo a rollout, hide its progress",
-        "t               themes",
-        "I               details, on wide terminals",
+        "t  I            themes, details on wide terminals",
         ":  :ns <name>   go to any type, or namespace by name",
         "c n 1 2 3, tab  contexts, namespaces, pods, ...",
+        "0               every namespace, or just the one",
         "j k g G         move",
         "q, ctrl-c       quit",
     ]

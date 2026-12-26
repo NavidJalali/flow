@@ -166,3 +166,22 @@ test "a longer cell next to an empty one still moves the columns" {
     read_all(mut live, "EVENT   NAME   NOTE   AGE\nADDED   a      x      1d\nADDED   longer-name          2d\nADDED   b                    3d\n", 0)
     assert rows_text(live) == "a|x|1d\nlonger-name||2d\nb||3d"
 }
+
+test "objects of the same name in two namespaces are two rows" {
+    let live = LiveTable.new()
+    read_all(mut live, "EVENT      NAMESPACE   NAME    AGE\nADDED      billing     api-1   3d\nADDED      shop        api-1   4d\nDELETED    billing     api-1   3d\n", 0)
+    assert rows_text(live) == "shop|api-1|4d"
+}
+
+test "a type's own namespace column does not tell rows apart" {
+    let live = LiveTable.new()
+    read_all(mut live, "EVENT      NAME   NAMESPACE   AGE\nADDED      a      x           3d\nMODIFIED   a      y           3d\n", 0)
+    assert rows_text(live) == "a|y|3d"
+}
+
+test "every namespace is listed and watched" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let every: Listing = .Everywhere { context: id.ContextName.parse("demo-a")?, resource: .Pods }
+        assert listed(FAKE, every, true, false) == "3 under NAMESPACE; 3 under NAMESPACE; over"
+    }
+}

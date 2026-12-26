@@ -123,3 +123,9 @@ test "a long list is read right though its columns move between batches" {
     assert joined(table.rows[1].cells) == "b 1/1 Running 0 5d12h app=b,team=x"
     assert joined(table.rows[2].cells) == "c-with-a-long-name 0/1 ContainerStatusUnknown 14 (5m ago) 3d app=c"
 }
+
+test "every namespace is listed without naming one" {
+    let context = id.ContextName.parse("c1")?
+    assert joined(everywhere_args(context, .Pods)) == "--context c1 --request-timeout=15s get pods --show-labels --all-namespaces"
+    assert joined(everywhere_args(context, .Deployments)) == "--context c1 --request-timeout=15s get deployments --all-namespaces"
+}

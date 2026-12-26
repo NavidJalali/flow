@@ -298,7 +298,12 @@ priv fn compare_keys(a: SortKey, b: SortKey, entries: Vec<Entry>, reversed: bool
         (.None, .None) => std.text.cmp(a.text, b.text),
     }
     if order != std.Ordering.Equal { return if reversed { order.reverse() } else { order } }
-    std.text.cmp(entries[a.entry].name, entries[b.entry].name)
+    let by_name = std.text.cmp(entries[a.entry].name, entries[b.entry].name)
+    if by_name != std.Ordering.Equal { return by_name }
+    match (entries[a.entry].ns, entries[b.entry].ns) {
+        (.Some(x), .Some(y)) => std.text.cmp(x.as_str(), y.as_str()),
+        _ => .Equal,
+    }
 }
 
 priv fn sort_entries(table: Table, entries: Vec<Entry>, move picked: Vec<u64>, sort: Sort) -> Vec<u64> {

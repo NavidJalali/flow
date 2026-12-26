@@ -10,7 +10,7 @@ priv fn entry_key(s: State, entry: Entry) -> Option<RowKey> {
             .Err(_) => .None,
         },
         .Of { .. } => match try id.ObjectName.parse(entry.name) {
-            .Ok(name) => .Some(.Object { name: name.clone() }),
+            .Ok(name) => .Some(.Object { ns: entry.ns.clone(), name: name.clone() }),
             .Err(_) => .None,
         },
     }
@@ -44,7 +44,7 @@ priv fn in_use(s: State) -> Option<RowKey> {
         .Of { resource } => {
             if !(resource is .Namespaces) { return .None }
             match try id.ObjectName.parse(place.ns.as_str()) {
-                .Ok(name) => .Some(.Object { name: name.clone() }),
+                .Ok(name) => .Some(.Object { ns: .None, name: name.clone() }),
                 .Err(_) => .None,
             }
         }
@@ -55,8 +55,12 @@ priv fn in_use(s: State) -> Option<RowKey> {
 priv fn find_line(s: State, key: RowKey) -> Option<u64> {
     let wanted = match key {
         .Context { name } => name.as_str(),
-        .Object { name } => name.as_str(),
+        .Object { ns: _, name } => name.as_str(),
         .Group { .. } => "",
+    }
+    let own: Option<id.Namespace> = match key {
+        .Object { ns, name: _ } => ns.clone(),
+        _ => .None,
     }
     for i in 0..s.lines.len() {
         let same = match s.lines[i] {
@@ -64,7 +68,7 @@ priv fn find_line(s: State, key: RowKey) -> Option<u64> {
                 .Group { app: looked_for } => app == looked_for,
                 _ => false,
             },
-            .Item { entry } => !wanted.is_empty() && s.entries[entry].name == wanted,
+            .Item { entry } => !wanted.is_empty() && s.entries[entry].name == wanted && s.entries[entry].ns == own,
         }
         if same { return .Some(i) }
     }
@@ -128,14 +132,17 @@ priv fn shows_pods(s: State) -> bool {
 
 /// Has the pods on screen measured, and nothing when there are none.
 priv fn watch_vitals(mut s: State) {
-    let wanted: Option<Place> = if shows_pods(s) { s.place.clone() } else { .None }
+    let wanted: Option<Reach> = match s.ground() {
+        .Some(place) => if !shows_pods(s) { .None } else if s.lists_everywhere() { .Some(.Everywhere { context: place.context.clone() }) } else { .Some(.Within { place: place.clone() }) },
+        .None => .None,
+    }
     if wanted == s.watched { return }
     match wanted {
-        .Some(place) => {
-            s.vitals_outbox.push(.Watch { place: place.clone() })
-            if s.metrics_place != wanted {
+        .Some(reach) => {
+            s.vitals_outbox.push(.Watch { reach: reach.clone() })
+            if s.metrics_reach != wanted {
                 s.metrics = Metrics.new()
-                s.metrics_place = .Some(place.clone())
+                s.metrics_reach = .Some(reach.clone())
             }
         }
         .None => s.vitals_outbox.push(.Stop),
@@ -198,6 +205,8 @@ priv fn turn_to(mut s: State, move page: Page) {
         if old.page == page { s.narrowing = old.narrowing.clone() }
     }
     s.page = move page
+    if !(s.page is .Of(.PodsOf { .. })) { s.within = .None }
+    s.subject = .None
     s.table = Table { columns: [], rows: [] }
     s.entries = []
     s.lines = []
@@ -231,6 +240,7 @@ priv fn use_namespace(mut s: State, move ns: id.Namespace) {
         remember(mut s.memory, choice.clone())
         s.chosen = .Some(choice.clone())
         s.place = .Some(move choice)
+        s.everywhere = false
         show(mut s, .Of { resource: .Pods })
     }
 }
@@ -239,9 +249,41 @@ priv fn use_context(mut s: State, move name: id.ContextName) {
     // Nothing can be done in a cluster until it has opened; its namespaces are
     // what comes next.
     s.place = .None
+    s.everywhere = false
     turn_to(mut s, .Of { resource: .Namespaces })
     s.list_outbox.push(.Stop)
     s.outbox.push(.Open { context: .Some(move name) })
+}
+
+/// Lists what is on screen in every namespace: pods, if it is not in any.
+priv fn list_everywhere(mut s: State) {
+    let place = match s.place {
+        .Some(open) => open.clone(),
+        .None => return,
+    }
+    if s.lists_everywhere() { return }
+    let selected = s.selected.clone()
+    let page = s.page.clone()
+    s.everywhere = true
+    if !s.lists_everywhere() { page = .Of { resource: .Pods } }
+    let stays = page == s.page
+    show(mut s, move page)
+    if stays && selected is .Some(.Object { ns: _, name }) {
+        s.selected = .Some(.Object { ns: .Some(place.ns.clone()), name: name.clone() })
+    }
+}
+
+/// Goes back to the namespace in use, and stays on the object if it is in there.
+priv fn list_one_namespace(mut s: State) {
+    let selected = s.selected.clone()
+    s.everywhere = false
+    let page = s.page.clone()
+    show(mut s, move page)
+    if s.place is .Some(place) {
+        if selected is .Some(.Object { ns: .Some(own), name }) {
+            if own == place.ns { s.selected = .Some(.Object { ns: .None, name: name.clone() }) }
+        }
+    }
 }
 
 /// The page a key leads to.
@@ -273,8 +315,9 @@ priv fn go_back(mut s: State) {
     } else if s.page is .Of(.PodsOf { workload, name }) {
         let left = name.clone()
         let parent = workload.resource()
+        let own = s.within.clone()
         show(mut s, .Of { resource: move parent })
-        s.selected = .Some(.Object { name: move left })
+        s.selected = .Some(.Object { ns: move own, name: move left })
     } else {
         dismiss_rollout(mut s)
     }
@@ -333,6 +376,8 @@ priv fn on_list_key(mut s: State, code: u32) -> bool {
         ask_creation(mut s)
     } else if code == 'u' {
         undo_rollout(mut s)
+    } else if code == '0' {
+        if s.lists_everywhere() { list_one_namespace(mut s) } else { list_everywhere(mut s) }
     } else if page_for(s, code) is .Some(page) {
         go_to(mut s, page.clone())
     } else if !on_table_key(mut s, code) {
@@ -347,6 +392,10 @@ priv fn on_row_key(mut s: State, code: u32) {
         .Some(key) => key.clone(),
         .None => return,
     }
+    if code == 'Y' {
+        if !(selected is .Group { .. }) { s.to_copy = .Some(move selected) }
+        return
+    }
     match move selected {
         .Group { app } => {
             if code == terminal.KEY_ENTER {
@@ -357,9 +406,11 @@ priv fn on_row_key(mut s: State, code: u32) {
         .Context { name } => {
             if code == terminal.KEY_ENTER { use_context(mut s, move name) }
         }
-        .Object { name } => {
-            if s.place is .Some(place) {
-                let here = place.clone()
+        .Object { ns, name } => {
+            if s.ground() is .Some(ground) {
+                let here = ground.clone()
+                if ns is .Some(own) { here.ns = own.clone() }
+                s.subject = .Some(here.clone())
                 on_object_key(mut s, here, name, code)
             }
         }
@@ -373,6 +424,7 @@ priv fn enter(mut s: State, place: Place, resource: Resource, name: id.ObjectNam
             std.Malformed { .. } => s.notice = .Problem { text: "Not a usable namespace: ${name.as_str()}" },
         }
     } else if resource.workload() is .Some(workload) {
+        if s.everywhere { s.within = .Some(place.ns.clone()) }
         show(mut s, .Of { resource: .PodsOf { workload, name: name.clone() } })
     } else if resource.is_pods() {
         open_logs(mut s, place, name)
@@ -382,9 +434,9 @@ priv fn enter(mut s: State, place: Place, resource: Resource, name: id.ObjectNam
 }
 
 priv fn on_object_key(mut s: State, place: Place, name: id.ObjectName, code: u32) {
-    let target = match s.target() {
-        .Some(found) => found.clone(),
-        .None => return,
+    let target = match s.page {
+        .Of { resource } => Target { place: place.clone(), resource: resource.clone() },
+        .Contexts => return,
     }
     if code == 'i' && target.resource.workload() is .None {
         s.notice = .Hint { text: "Only workloads have an image to change. I shows or hides the details." }
@@ -414,7 +466,7 @@ priv fn on_object_key(mut s: State, place: Place, name: id.ObjectName, code: u32
         } else if code == 'i' {
             open_image(mut s, place, workload, name)
         } else if code == 'x' && workload == Workload.Deployment {
-            open_creation(mut s, .Service, name.as_str())
+            open_creation_in(mut s, place, .Service, name.as_str())
         } else if code == 'r' {
             let restart: Request = .Restart { place: place.clone(), workload, name: name.clone() }
             confirm(mut s, move restart, "Its pods will be replaced.", true)

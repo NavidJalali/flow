@@ -117,13 +117,17 @@ priv fn listed_type(s: State) -> Option<ClusterType> {
     }
 }
 
+/// Creates something in the namespace in use.
 priv fn open_creation(mut s: State, blueprint: Blueprint, of: str) {
-    let place = match s.place {
-        .Some(open) => open.clone(),
-        .None => return,
+    if s.place is .Some(open) {
+        let here = open.clone()
+        open_creation_in(mut s, here, blueprint, of)
     }
+}
+
+priv fn open_creation_in(mut s: State, place: Place, blueprint: Blueprint, of: str) {
     let creation = Creation {
-        place,
+        place: place.clone(),
         blueprint,
         stage: .Filling,
         fields: fields_of(blueprint, of),

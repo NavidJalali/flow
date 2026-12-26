@@ -56,16 +56,19 @@ pub struct LiveTable {
     /// Where the event column and the others start, in characters.
     starts: Vec<u64>
     name_at: Option<u64>
+    /// Whether names are only unique together with the namespace before them.
+    namespaced: bool
     age_at: Option<u64>
     restarts_at: Option<u64>
     /// Deleted rows stay until the watch is started afresh.
     rows: Vec<LiveRow>
-    /// Where each name that is not deleted is in `rows`.
+    /// Where each name that is not deleted is in `rows`, with its namespace if
+    /// there are several.
     places: Map<str, u64>
 }
 
 pub fn LiveTable.new() -> LiveTable {
-    LiveTable { columns: [], starts: [], name_at: .None, age_at: .None, restarts_at: .None, rows: [], places: Map.new() }
+    LiveTable { columns: [], starts: [], name_at: .None, namespaced: false, age_at: .None, restarts_at: .None, rows: [], places: Map.new() }
 }
 
 /// Splits a row that has an empty cell and one longer than any before it, which
@@ -111,6 +114,7 @@ priv fn read_header(mut live: LiveTable, line: str) {
     let table = Table { columns: cells_of(line, live.starts), rows: [] }
     let _ = table.columns.try_remove(0)
     live.name_at = column_index(table, "NAME")
+    live.namespaced = table.is_namespaced()
     live.age_at = column_index(table, "AGE")
     live.restarts_at = column_index(table, "RESTARTS")
     live.columns = table.columns.clone()
@@ -130,6 +134,7 @@ pub fn LiveTable.read(mut live: LiveTable, line: str, now_ms: u64) {
         .None => return,
     }
     if name.is_empty() { return }
+    if live.namespaced { name = name_within(cells[0], name) }
     if event == "DELETED" {
         if live.places.remove(name) is .Some(at) { live.rows[at].deleted = true }
         return
@@ -275,6 +280,7 @@ priv fn list_args(
             }
             _ => rows_args(target),
         },
+        .Everywhere { context, resource } => everywhere_args(context, resource),
     }
 }
 

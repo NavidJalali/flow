@@ -85,7 +85,7 @@ test "after a shell the same row is selected and the list read again" {
 }
 
 test "a shell is offered for pods only" {
-    let pod: RowKey = .Object { name: object("api-1")? }
+    let pod: RowKey = .Object { ns: .None, name: object("api-1")? }
     let has_shell = false
     for each in actions_for(.Of { resource: .Pods }, pod, true) {
         if each.label == "Shell" { has_shell = each.key == 's' }

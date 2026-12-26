@@ -47,7 +47,8 @@ pub enum Page {
 @derive(std.Eq)
 pub enum RowKey {
     Context { name: id.ContextName }
-    Object { name: id.ObjectName }
+    /// The namespace is only there where several are listed.
+    Object { ns: Option<id.Namespace>, name: id.ObjectName }
     /// The heading of a group; `None` is the group of pods without a known app.
     Group { app: Option<id.AppName> }
 }
@@ -141,10 +142,10 @@ pub enum Msg {
     ForwardReady { forward: id.ForwardId }
     /// It ended by itself.
     ForwardEnded { forward: id.ForwardId, reason: str }
-    Specs { place: Place, specs: Vec<NamedPod> }
-    Usage { place: Place, usage: Vec<Usage> }
+    Specs { reach: Reach, specs: Vec<NamedPod> }
+    Usage { reach: Reach, usage: Vec<Usage> }
     /// `usage` tells which of the two could not be read.
-    MetricsFailed { place: Place, usage: bool, error: str }
+    MetricsFailed { reach: Reach, usage: bool, error: str }
     Types { context: id.ContextName, types: Vec<ClusterType> }
     TypesFailed { context: id.ContextName, error: str }
 }
@@ -160,6 +161,13 @@ pub enum Notice {
 pub struct State {
     /// `None` while a context is still opening.
     place: Option<Place>
+    /// Whether lists are of every namespace, rather than the one in `place`.
+    everywhere: bool
+    /// The namespace of the workload whose pods are listed, if it was chosen from a
+    /// list of every namespace.
+    within: Option<id.Namespace>
+    /// Where the object last acted on is, which what is open is about.
+    subject: Option<Place>
     page: Page
     table: Table
     loaded: bool
@@ -223,10 +231,10 @@ pub struct State {
     notice: Notice
     log: LogView
     metrics: Metrics
-    /// The place the metrics are of.
-    metrics_place: Option<Place>
+    /// What the metrics are of.
+    metrics_reach: Option<Reach>
     /// What the collector was last told to measure.
-    watched: Option<Place>
+    watched: Option<Reach>
     vitals_outbox: Vec<VitalsRequest>
     vitals_name: Option<id.ObjectName>
     vitals_top: u64
@@ -250,6 +258,8 @@ pub struct State {
     memory: Vec<Place>
     /// A choice that has not been written to disk yet.
     chosen: Option<Place>
+    /// The row whose name is to be put on the clipboard.
+    to_copy: Option<RowKey>
     /// Confirmed changes whose result has not come back yet.
     unfinished: u64
     list_outbox: Vec<ListRequest>
@@ -261,6 +271,9 @@ pub fn State.new() -> State {
     outbox.push(.Open { context: .None })
     State {
         place: .None,
+        everywhere: false,
+        within: .None,
+        subject: .None,
         page: .Of { resource: .Pods },
         table: Table { columns: [], rows: [] },
         loaded: false,
@@ -308,7 +321,7 @@ pub fn State.new() -> State {
         notice: .Quiet,
         log: LogView.new(),
         metrics: Metrics.new(),
-        metrics_place: .None,
+        metrics_reach: .None,
         watched: .None,
         vitals_outbox: [],
         vitals_name: .None,
@@ -325,9 +338,31 @@ pub fn State.new() -> State {
         types_outbox: [],
         memory: [],
         chosen: .None,
+        to_copy: .None,
         unfinished: 0,
         list_outbox: [],
         outbox,
+    }
+}
+
+/// Whether the list on screen is of every namespace. Namespaces are in none, and a
+/// workload has its pods in its own.
+pub fn State.lists_everywhere(s: State) -> bool {
+    if !s.everywhere { return false }
+    match s.page {
+        .Contexts => false,
+        .Of { resource } => !(resource is .Namespaces) && !(resource is .PodsOf { .. }),
+    }
+}
+
+/// Where the rows are that do not say it themselves.
+pub fn State.ground(s: State) -> Option<Place> {
+    match s.place {
+        .Some(place) => match s.within {
+            .Some(ns) => .Some(Place { context: place.context.clone(), ns: ns.clone() }),
+            .None => .Some(place.clone()),
+        },
+        .None => .None,
     }
 }
 
@@ -335,7 +370,7 @@ pub fn State.new() -> State {
 pub fn State.target(s: State) -> Option<Target> {
     match s.page {
         .Contexts => .None,
-        .Of { resource } => match s.place {
+        .Of { resource } => match s.ground() {
             .Some(place) => .Some(Target { place: place.clone(), resource: resource.clone() }),
             .None => .None,
         },
@@ -354,7 +389,9 @@ pub fn State.can_delete(s: State) -> bool {
 pub fn State.listing(s: State) -> Option<Listing> {
     if s.page is .Contexts { return .Some(.Contexts) }
     match s.target() {
-        .Some(target) => .Some(.Cluster { target: target.clone() }),
+        .Some(target) => if s.lists_everywhere() {
+            .Some(.Everywhere { context: target.place.context.clone(), resource: target.resource.clone() })
+        } else { .Some(.Cluster { target: target.clone() }) },
         .None => .None,
     }
 }
@@ -439,7 +476,7 @@ priv fn is_pending_delete(s: State, target: Target, name: id.ObjectName) -> bool
 priv fn is_showing_yaml(s: State, target: Target, name: id.ObjectName) -> bool {
     if base_mode(s) != Mode.Yaml || s.yaml_name != Option<id.ObjectName>.Some(name.clone()) { return false }
     match s.target() {
-        .Some(shown) => shown == target,
+        .Some(shown) => shown.resource == target.resource && s.subject == Option<Place>.Some(target.place.clone()),
         .None => false,
     }
 }
@@ -486,7 +523,7 @@ pub fn apply(mut s: State, move msg: Msg) {
             if s.description.is_of(target, name) { s.description.error = error.clone() }
         }
         .Containers { place, name, roster } => {
-            let shown = s.log.name == Option<id.ObjectName>.Some(name.clone()) && s.place == Option<Place>.Some(place.clone())
+            let shown = s.log.name == Option<id.ObjectName>.Some(name.clone()) && s.subject == Option<Place>.Some(place.clone())
             if shown { s.log.learn(roster.clone()) }
             choose_shell(mut s, place, name, roster)
         }
@@ -543,20 +580,20 @@ pub fn apply(mut s: State, move msg: Msg) {
         .LogLines { session, lines } => {
             if s.log.name is .Some(_) && session == s.log.session { s.log.add(lines) }
         }
-        .Specs { place, specs } => {
-            if s.metrics_place == Option<Place>.Some(place.clone()) {
+        .Specs { reach, specs } => {
+            if s.metrics_reach == Option<Reach>.Some(reach.clone()) {
                 s.metrics.take_specs(specs)
                 show_metrics(mut s)
             }
         }
-        .Usage { place, usage } => {
-            if s.metrics_place == Option<Place>.Some(place.clone()) {
+        .Usage { reach, usage } => {
+            if s.metrics_reach == Option<Reach>.Some(reach.clone()) {
                 s.metrics.take_usage(usage)
                 show_metrics(mut s)
             }
         }
-        .MetricsFailed { place, usage, error } => {
-            if s.metrics_place == Option<Place>.Some(place.clone()) {
+        .MetricsFailed { reach, usage, error } => {
+            if s.metrics_reach == Option<Reach>.Some(reach.clone()) {
                 if usage { s.metrics.usage_error = error.clone() } else { s.metrics.specs_error = error.clone() }
                 // The room kept for them is free again.
                 show_metrics(mut s)
